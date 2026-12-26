@@ -11,3 +11,5 @@ curl -fsSL https://raw.githubusercontent.com/Maradantom/mydock/main/installer-my
 ```
 
 MyDock vérifie ensuite ce dépôt toutes les heures et se met à jour tout seul. Cela se désactive dans Réglages > Plus d'options.
+
+Météo et recherche de villes : [Open-Meteo](https://open-meteo.com).
