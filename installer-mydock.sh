@@ -4,7 +4,7 @@
 # L'identifiant interne reste local.mondock.app pour garder les reglages.
 # Desinstaller : quitter MyDock (le Dock d'Apple revient) puis mettre ce fichier .app a la corbeille.
 set -euo pipefail
-BUILD=9
+BUILD=10
 
 if [ "$(uname)" != "Darwin" ]; then
   echo "Ce script fonctionne uniquement sur un Mac."; exit 1
@@ -30,6 +30,7 @@ import AppKit
 import SwiftUI
 import IOKit.ps
 import ServiceManagement
+import UniformTypeIdentifiers
 
 // MARK: - Reglages faciles a changer
 let latitude = 45.76   // Lyon
@@ -40,6 +41,7 @@ enum DockWidget: String, CaseIterable, Identifiable {
     case clock, weather, music, pomodoro, battery, trash, downloads, screenshot, badges
 
     var id: String { rawValue }
+    var itemID: String { "widget:" + rawValue }
 
     var title: String {
         switch self {
@@ -94,7 +96,8 @@ enum Prompt {
 
 // MARK: - Donnees
 final class DockModel: ObservableObject {
-    @Published var apps: [String] = []
+    // Tout le dock, dans l'ordre : apps (chemin), "folder:", "widget:" et "separator:"
+    @Published var items: [String] = []
     @Published var temperature = "--"
     @Published var weatherSymbol = "cloud"
     @Published var battery: Int? = nil
@@ -104,10 +107,11 @@ final class DockModel: ObservableObject {
     @Published var artist = ""
     @Published var playing = false
     @Published var pomodoroEnd: Date? = nil
-    @Published var mouseX: CGFloat? = nil
-    @Published var dragged: String? = nil
-    @Published var dragX: CGFloat = 0
-    @Published var dragOutside = false
+    let motion = DockMotion()
+    var onResize: () -> Void = {}
+    var onSettings: () -> Void = {}
+    var onFolder: (String?) -> Void = { _ in }
+    @Published var trusted = false
     @Published var launching: String? = nil
     @Published var hiddenWidgets: Set<String> = ["downloads", "screenshot"]
     @Published var size: Double = 46 { didSet { UserDefaults.standard.set(size, forKey: "size") } }
@@ -117,7 +121,6 @@ final class DockModel: ObservableObject {
     @Published var pomodoroMinutes = 25 { didSet { UserDefaults.standard.set(pomodoroMinutes, forKey: "pomodoro") } }
     @Published var badges: [String: String] = [:]
     @Published var folders: [String: AppFolder] = [:]
-    @Published var dropFolder: String? = nil
     private var icons: [String: NSImage] = [:]
     private var bundleIDs: [String: String] = [:]
     private let badgeQueue = DispatchQueue(label: "mondock.badges")
@@ -138,18 +141,21 @@ final class DockModel: ObservableObject {
         if let data = store.data(forKey: "folders"),
            let value = try? JSONDecoder().decode([String: AppFolder].self, from: data) { folders = value }
         if let value = store.object(forKey: "autoUpdate") as? Bool { autoUpdate = value }
-        if let saved = UserDefaults.standard.stringArray(forKey: "apps") {
-            apps = saved
+        if let saved = store.stringArray(forKey: "items") {
+            items = saved
         } else {
-            apps = [
+            // Premiere ouverture, ou reprise de la liste d'une ancienne version
+            let apps = store.stringArray(forKey: "apps") ?? [
                 "/System/Library/CoreServices/Finder.app",
                 "/Applications/Safari.app",
-                "/Applications/Google Chrome.app",
-                "/Applications/Claude.app",
-                "/Applications/Spotify.app",
                 "/System/Applications/Mail.app",
                 "/System/Applications/Notes.app"
-            ].filter { FileManager.default.fileExists(atPath: $0) }
+            ]
+            items = ["widget:clock", "widget:weather"] + apps
+        }
+        // Chaque widget a toujours une place, meme quand il est masque
+        for widget in DockWidget.allCases where widget != .badges && !items.contains(widget.itemID) {
+            items.append(widget.itemID)
         }
     }
 
@@ -164,52 +170,127 @@ final class DockModel: ObservableObject {
         if widget == .badges && visible { askAccess() }
     }
 
-    var rowItems: [RowItem] {
-        var items: [RowItem] = apps.map { RowItem.app($0, true) }
-        if !extraApps.isEmpty {
-            items.append(.separator)
-            items += extraApps.map { RowItem.app($0, false) }
-        }
-        if shows(.trash) { items.append(.trash) }
-        return items
+    // Nature des elements
+    static let extrasSeparator = "separator:extras"
+    func isFolder(_ id: String) -> Bool { id.hasPrefix("folder:") }
+    func isSeparator(_ id: String) -> Bool { id.hasPrefix("separator:") }
+    func isApp(_ id: String) -> Bool { id.hasPrefix("/") }
+    func widgetKind(_ id: String) -> DockWidget? {
+        id.hasPrefix("widget:") ? DockWidget(rawValue: String(id.dropFirst(7))) : nil
+    }
+    func isIcon(_ id: String) -> Bool {
+        if isSeparator(id) { return false }
+        guard let widget = widgetKind(id) else { return true }
+        return widget == .trash || widget == .downloads || widget == .screenshot
+    }
+    func isRunning(_ id: String) -> Bool { runningPinned.contains(id) || extraApps.contains(id) }
+
+    var apps: [String] { items.filter { isApp($0) || isFolder($0) } }
+
+    private func isVisible(_ id: String) -> Bool {
+        guard let widget = widgetKind(id) else { return true }
+        if widget == .music { return musicVisible }
+        if widget == .battery { return batteryVisible }
+        return shows(widget)
     }
 
-    // Taille reelle : les icones retrecissent s'il y en a trop pour l'ecran.
-    // Mode compact : espaces reduits et musique sans titre, pour garder des icones lisibles.
-    var compact: Bool { fittedSize(gap: 10, musicWidth: DockWidget.music.width) < min(CGFloat(size), 36) }
-    var gap: CGFloat { compact ? 6 : 10 }
-    var musicWidth: CGFloat { compact ? 94 : DockWidget.music.width }
-    var appSize: CGFloat { fittedSize(gap: gap, musicWidth: musicWidth) }
-
-    private func fittedSize(gap: CGFloat, musicWidth: CGFloat) -> CGFloat {
-        var used: CGFloat = 90
-        for widget in DockWidget.allCases where shows(widget) && widget != .trash && widget != .badges {
-            if widget == .music {
-                if musicVisible { used += musicWidth + gap }
-            } else if widget != .battery || batteryVisible {
-                used += widget.width + gap
-            }
+    // Ce qui s'affiche : les apps ouvertes non rangees viennent apres la derniere app
+    var display: [String] {
+        var ids = items.filter { isVisible($0) }
+        if !extraApps.isEmpty {
+            let last = ids.lastIndex { isApp($0) || isFolder($0) } ?? -1
+            ids.insert(contentsOf: [DockModel.extrasSeparator] + extraApps, at: last + 1)
         }
-        let count = CGFloat(max(1, apps.count + extraApps.count + 1))
-        return min(CGFloat(size), max(20, (screenWidth - used) / count - gap))
+        return ids
+    }
+
+    // Les icones retrecissent s'il y en a trop pour l'ecran.
+    // Mode compact : espaces reduits et musique sans titre, pour garder des icones lisibles.
+    var compact: Bool { fittedSize(display, gap: 10, music: DockWidget.music.width) < min(CGFloat(size), 36) }
+
+    private func fixedWidth(_ id: String, music: CGFloat) -> CGFloat {
+        guard let widget = widgetKind(id) else { return 9 }
+        return widget == .music ? music : widget.width
+    }
+
+    private func fittedSize(_ ids: [String], gap: CGFloat, music: CGFloat) -> CGFloat {
+        var used: CGFloat = 90
+        var count: CGFloat = 0
+        for id in ids {
+            if isIcon(id) { count += 1 } else { used += fixedWidth(id, music: music) + gap }
+        }
+        return min(CGFloat(size), max(20, (screenWidth - used) / max(1, count) - gap))
+    }
+
+    var layout: DockLayout {
+        let ids = display
+        let tight = compact
+        let music: CGFloat = tight ? 94 : DockWidget.music.width
+        var result = DockLayout()
+        result.gap = tight ? 6 : 10
+        result.size = fittedSize(ids, gap: result.gap, music: music)
+        result.ids = ids
+        var x: CGFloat = 0
+        for id in ids {
+            let icon = isIcon(id)
+            let width = icon ? result.size : fixedWidth(id, music: music)
+            result.widths.append(width)
+            result.magnifies.append(icon)
+            result.folders.append(isFolder(id))
+            result.centers.append(x + width / 2)
+            x += width + result.gap
+        }
+        return result
     }
 
     // Change des que la largeur ou la hauteur du dock doit changer
     var layoutKey: String {
-        "\(apps.count)|\(extraApps.count)|\(appSize)|\(compact)|\(zoom)|\(musicVisible)|\(batteryVisible)|\(hiddenWidgets.sorted())"
+        let current = layout
+        let end = (current.centers.last ?? 0) + (current.widths.last ?? 0) / 2
+        return "\(end)|\(current.size)|\(zoom)"
     }
 
     func icon(_ path: String) -> NSImage {
         if let image = icons[path] { return image }
         let image: NSImage
         if let folder = folders[path] {
-            image = folderIcon(folder)
+            image = DockModel.bitmap(folderIcon(folder))
+        } else if let widget = widgetKind(path) {
+            image = DockModel.bitmap(widgetIcon(widget))
         } else {
-            image = NSWorkspace.shared.icon(forFile: path)
-            image.size = NSSize(width: 256, height: 256)
+            image = DockModel.bitmap(NSWorkspace.shared.icon(forFile: path))
         }
         icons[path] = image
         return image
+    }
+
+    private func widgetIcon(_ widget: DockWidget) -> NSImage {
+        switch widget {
+        case .trash:
+            return NSImage(named: NSImage.trashEmptyName) ?? NSImage()
+        case .downloads:
+            let file = "/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/DownloadsFolder.icns"
+            return NSImage(contentsOfFile: file) ?? NSWorkspace.shared.icon(for: .folder)
+        default:
+            return NSWorkspace.shared.icon(forFile: "/System/Applications/Utilities/Screenshot.app")
+        }
+    }
+
+    // Image deja calculee une fois pour toutes : les deplacements restent fluides
+    private static func bitmap(_ image: NSImage) -> NSImage {
+        let side = 256
+        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: side, pixelsHigh: side,
+                                         bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                         colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+              let context = NSGraphicsContext(bitmapImageRep: rep) else { return image }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = context
+        context.imageInterpolation = .high
+        image.draw(in: NSRect(x: 0, y: 0, width: side, height: side))
+        NSGraphicsContext.restoreGraphicsState()
+        let result = NSImage(size: NSSize(width: side, height: side))
+        result.addRepresentation(rep)
+        return result
     }
 
     private func folderIcon(_ folder: AppFolder) -> NSImage {
@@ -228,10 +309,9 @@ final class DockModel: ObservableObject {
     }
 
     // Dossiers : ranges dans la liste des apps sous un identifiant "folder:..."
-    func isFolder(_ path: String) -> Bool { path.hasPrefix("folder:") }
-
     func name(_ path: String) -> String {
         if let folder = folders[path] { return folder.name }
+        if let widget = widgetKind(path) { return widget.title }
         return URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
     }
 
@@ -247,15 +327,14 @@ final class DockModel: ObservableObject {
     func createFolder(_ name: String, with paths: [String]) {
         guard let first = paths.first else { return }
         let id = "folder:" + UUID().uuidString
-        let position = apps.firstIndex(of: first) ?? apps.count
         folders[id] = AppFolder(name: name, apps: [])
-        apps.insert(id, at: position)
+        if let position = items.firstIndex(of: first) { items.insert(id, at: position) } else { append(id) }
         paths.forEach { move($0, into: id) }
     }
 
     func move(_ path: String, into id: String) {
-        guard !isFolder(path), folders[id] != nil else { return }
-        apps.removeAll { $0 == path }
+        guard isApp(path), folders[id] != nil else { return }
+        items.removeAll { $0 == path }
         for key in Array(folders.keys) { folders[key]?.apps.removeAll { $0 == path } }
         folders[id]?.apps.append(path)
         removeEmptyFolders()
@@ -264,16 +343,15 @@ final class DockModel: ObservableObject {
 
     func takeOut(_ path: String, of id: String) {
         folders[id]?.apps.removeAll { $0 == path }
-        let position = (apps.firstIndex(of: id) ?? apps.count - 1) + 1
-        apps.insert(path, at: min(max(0, position), apps.count))
+        if let position = items.firstIndex(of: id) { items.insert(path, at: position + 1) } else { append(path) }
         removeEmptyFolders()
         saveFolders()
     }
 
     func dissolve(_ id: String) {
-        guard let folder = folders[id], let position = apps.firstIndex(of: id) else { return }
-        apps.remove(at: position)
-        apps.insert(contentsOf: folder.apps, at: position)
+        guard let folder = folders[id], let position = items.firstIndex(of: id) else { return }
+        items.remove(at: position)
+        items.insert(contentsOf: folder.apps, at: position)
         folders[id] = nil
         saveFolders()
     }
@@ -286,7 +364,7 @@ final class DockModel: ObservableObject {
     private func removeEmptyFolders() {
         for (id, folder) in folders where folder.apps.isEmpty {
             folders[id] = nil
-            apps.removeAll { $0 == id }
+            items.removeAll { $0 == id }
         }
     }
 
@@ -330,6 +408,10 @@ final class DockModel: ObservableObject {
     }
 
     func drop(_ urls: [URL], on path: String) {
+        if let widget = widgetKind(path) {
+            if widget == .trash { NSWorkspace.shared.recycle(urls, completionHandler: nil) }
+            return
+        }
         let newApps = urls.filter { $0.pathExtension == "app" }
         let files = urls.filter { $0.pathExtension != "app" }
         if isFolder(path) {
@@ -365,7 +447,7 @@ final class DockModel: ObservableObject {
         let paths = appleDockApps()
         guard paths.count > 1 else { return }
         folders = [:]
-        apps = paths
+        replaceApps(paths)
         saveFolders()
         UserDefaults.standard.set(true, forKey: "importedDock")
     }
@@ -389,56 +471,89 @@ final class DockModel: ObservableObject {
         let sorted = apps.enumerated().sorted { a, b in
             (position(a.element), a.offset) < (position(b.element), b.offset)
         }
-        apps = sorted.map { $0.element }
+        replaceApps(sorted.map { $0.element })
         saveFolders()
         UserDefaults.standard.set(true, forKey: "orderRestored")
     }
 
     // Reorganiser
-    private func saveApps() { UserDefaults.standard.set(apps, forKey: "apps") }
+    private func saveApps() { UserDefaults.standard.set(items, forKey: "items") }
 
-    func drag(_ path: String, to x: CGFloat, outside: Bool) {
-        guard let index = apps.firstIndex(of: path) else { return }
-        dragged = path
-        dragX = x
-        dragOutside = outside
-        let position = x / (appSize + gap)
-        let target = min(apps.count - 1, max(0, Int(position)))
-        var over: String? = nil
-        if target != index, isFolder(apps[target]), !isFolder(path) {
-            // Au milieu d'un dossier : on range dedans. Au-dela : on passe a cote.
-            let inside = position - CGFloat(target)
-            let passed = index < target ? inside > 0.8 : inside < 0.2
-            if !passed { over = apps[target] }
+    // Ajoute apres la derniere app
+    private func append(_ id: String) {
+        let last = items.lastIndex { isApp($0) || isFolder($0) } ?? -1
+        items.insert(id, at: last + 1)
+    }
+
+    // Change la liste des apps sans bouger les widgets ni les separateurs
+    private func replaceApps(_ list: [String]) {
+        var rest = list[...]
+        var result: [String] = []
+        var end = 0
+        for id in items {
+            if isApp(id) || isFolder(id) {
+                if let next = rest.popFirst() { result.append(next) }
+                end = result.count
+            } else {
+                result.append(id)
+            }
         }
-        if dropFolder != over { dropFolder = over }
-        if over == nil, target != index {
-            apps.remove(at: index)
-            apps.insert(path, at: target)
-        }
+        result.insert(contentsOf: rest, at: end)
+        items = result
     }
 
     func endDrag() {
-        guard let path = dragged else { return }
-        let remove = dragOutside
-        let folder = dropFolder
-        dropFolder = nil
-        dragged = nil
-        dragOutside = false
-        mouseX = nil
-        if remove {
-            removeApp(path)
-        } else if let folder = folder {
-            move(path, into: folder)
-        } else {
-            saveApps()
+        guard let id = motion.dragged else { return }
+        let outside = motion.outside
+        let folder = motion.over
+        let others = motion.frozen.ids.filter { $0 != id }
+        let target = min(motion.target, others.count)
+        withAnimation(.easeOut(duration: 0.15)) {
+            motion.reset()
+            if outside {
+                remove(id)
+            } else if let folder = folder {
+                move(id, into: folder)
+            } else {
+                // Se place juste apres son voisin de gauche (les apps ouvertes non rangees ne comptent pas)
+                items.removeAll { $0 == id }
+                let anchor = others[..<target].last { items.contains($0) }
+                let position = anchor.flatMap { items.firstIndex(of: $0) }.map { $0 + 1 } ?? 0
+                items.insert(id, at: position)
+                saveApps()
+                refreshRunning()
+            }
         }
     }
 
-    func shift(_ path: String, by step: Int) {
-        guard let index = apps.firstIndex(of: path), apps.indices.contains(index + step) else { return }
-        apps.swapAt(index, index + step)
+    func addSeparator(after id: String? = nil) {
+        let separator = "separator:" + UUID().uuidString
+        if let id = id, let position = items.firstIndex(of: id) {
+            items.insert(separator, at: position + 1)
+        } else {
+            append(separator)
+        }
         saveApps()
+    }
+
+    func shift(_ path: String, by step: Int) {
+        let list = apps
+        guard let index = list.firstIndex(of: path), list.indices.contains(index + step),
+              let from = items.firstIndex(of: path), let to = items.firstIndex(of: list[index + step]) else { return }
+        items.swapAt(from, to)
+        saveApps()
+    }
+
+    // Clic sur une icone
+    func activate(_ id: String) {
+        if isFolder(id) { onFolder(id); return }
+        onFolder(nil)
+        switch widgetKind(id) {
+        case .trash: openFolder(".Trash")
+        case .downloads: openFolder("Downloads")
+        case .screenshot: open("/System/Applications/Utilities/Screenshot.app", running: true)
+        default: if isApp(id) { open(id, running: isRunning(id)) }
+        }
     }
 
     private func bundleID(_ path: String) -> String {
@@ -449,6 +564,7 @@ final class DockModel: ObservableObject {
     }
 
     func refreshRunning() {
+        guard motion.dragged == nil else { return }
         var openApps: [(id: String, path: String)] = []
         for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
             guard let path = app.bundleURL?.path else { continue }
@@ -480,8 +596,29 @@ final class DockModel: ObservableObject {
         _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
     }
 
+    // Efface l'ancienne autorisation de MyDock (et de lui seul) puis la redemande :
+    // une autorisation donnee a une version precedente peut rester cochee sans marcher
+    func repairAccess() {
+        badgeQueue.async { [weak self] in
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+            process.arguments = ["reset", "Accessibility", "local.mondock.app"]
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            do {
+                try process.run()
+                process.waitUntilExit()
+            } catch {
+                NSLog("MyDock : \(error)")
+            }
+            DispatchQueue.main.async { self?.askAccess() }
+        }
+    }
+
     func updateBadges() {
-        guard shows(.badges), AXIsProcessTrusted(),
+        let allowed = AXIsProcessTrusted()
+        if allowed != trusted { trusted = allowed }
+        guard shows(.badges), allowed,
               let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first else {
             if !badges.isEmpty { badges = [:] }
             return
@@ -534,9 +671,11 @@ final class DockModel: ObservableObject {
         every(3600) { [weak self] in
             if self?.autoUpdate == true { Updater.check(manual: false) }
         }
-        if shows(.badges), !AXIsProcessTrusted(), !UserDefaults.standard.bool(forKey: "askedAccess") {
-            UserDefaults.standard.set(true, forKey: "askedAccess")
-            askAccess()
+        // Redemandee au plus une fois par version tant qu'elle manque
+        if shows(.badges), !AXIsProcessTrusted(),
+           UserDefaults.standard.integer(forKey: "askedAccessBuild") != Updater.build {
+            UserDefaults.standard.set(Updater.build, forKey: "askedAccessBuild")
+            repairAccess()
         }
         updateBadges()
         every(3) { [weak self] in self?.updateBadges() }
@@ -560,16 +699,17 @@ final class DockModel: ObservableObject {
     func addApp(_ url: URL) {
         let known = apps + folders.values.flatMap { $0.apps }
         guard url.pathExtension == "app", !known.contains(url.path) else { return }
-        apps.append(url.path)
-        UserDefaults.standard.set(apps, forKey: "apps")
+        append(url.path)
+        saveApps()
         refreshRunning()
     }
 
-    func removeApp(_ path: String) {
-        // Un dossier retire rend ses apps au dock
-        if isFolder(path) { dissolve(path); return }
-        apps.removeAll { $0 == path }
-        UserDefaults.standard.set(apps, forKey: "apps")
+    func remove(_ id: String) {
+        // Un dossier retire rend ses apps au dock ; un widget retire est juste masque
+        if isFolder(id) { dissolve(id); return }
+        if let widget = widgetKind(id) { setWidget(widget, visible: false); return }
+        items.removeAll { $0 == id }
+        saveApps()
         refreshRunning()
     }
 
@@ -684,52 +824,126 @@ final class DockModel: ObservableObject {
 }
 
 // MARK: - Interface
-enum RowItem: Hashable {
-    case app(String, Bool)
-    case separator
-    case trash
+// Mesures de la rangee au repos
+struct DockLayout {
+    var ids: [String] = []
+    var widths: [CGFloat] = []
+    var magnifies: [Bool] = []
+    var folders: [Bool] = []
+    var centers: [CGFloat] = []
+    var size: CGFloat = 46
+    var gap: CGFloat = 10
 }
 
-// Position au repos et agrandissement de chaque icone (effet de vague)
+// Agrandissement des icones autour de la souris
 struct Wave {
-    var centers: [CGFloat] = []
     var scales: [CGFloat] = []
     var offsets: [CGFloat] = []
     var left: CGFloat = 0
     var right: CGFloat = 0
 
-    init(items: [RowItem], size: CGFloat, zoom: CGFloat, gap: CGFloat, mouse: CGFloat?) {
-        var x: CGFloat = 0
-        var starts: [CGFloat] = []
+    init(_ layout: DockLayout, zoom: CGFloat, mouse: CGFloat?) {
+        let count = layout.ids.count
+        guard let mouse = mouse else {
+            scales = Array(repeating: 1, count: count)
+            offsets = Array(repeating: 0, count: count)
+            return
+        }
+        let radius = layout.size * 2.5
         var extras: [CGFloat] = []
-        let radius = size * 2.5
-        for item in items {
-            let width: CGFloat = item == .separator ? 1 : size
-            let center = x + width / 2
+        for index in 0..<count {
+            let distance = abs(mouse - layout.centers[index])
             var scale: CGFloat = 1
-            if let mouse = mouse, item != .separator, abs(mouse - center) < radius {
-                let wave = cos(Double(abs(mouse - center) / radius) * Double.pi / 2)
+            if layout.magnifies[index], distance < radius {
+                let wave = cos(Double(distance / radius) * Double.pi / 2)
                 scale = 1 + (zoom - 1) * CGFloat(wave * wave)
             }
-            starts.append(x)
-            centers.append(center)
+            let width = layout.widths[index]
+            let start = layout.centers[index] - width / 2
             scales.append(scale)
             extras.append(width * (scale - 1))
-            x += width + gap
-        }
-        if let mouse = mouse {
-            for index in items.indices {
-                let width: CGFloat = items[index] == .separator ? 1 : size
-                let part = min(1, max(0, (mouse - starts[index]) / width))
-                left += extras[index] * part
-            }
+            left += extras[index] * min(1, max(0, (mouse - start) / width))
         }
         var before: CGFloat = 0
-        for index in items.indices {
+        for index in 0..<count {
             offsets.append(before + extras[index] / 2 - left)
             before += extras[index]
         }
         right = before - left
+    }
+}
+
+// Souris et glisser, a part du reste : seule la rangee se redessine pendant un mouvement
+final class DockMotion: ObservableObject {
+    @Published var mouseX: CGFloat? = nil
+    @Published var dragged: String? = nil
+    @Published var dragX: CGFloat = 0
+    @Published var outside = false
+    @Published var target = 0
+    @Published var over: String? = nil
+    var origin = 0
+    var frozen = DockLayout()
+
+    func begin(_ id: String, _ layout: DockLayout) -> Bool {
+        guard let index = layout.ids.firstIndex(of: id) else { return false }
+        frozen = layout
+        origin = index
+        target = index
+        mouseX = nil
+        dragged = id
+        return true
+    }
+
+    private var shift: CGFloat { frozen.widths[origin] + frozen.gap }
+
+    // Les autres elements, comme si celui qu'on deplace n'etait plus la
+    private func compactCenter(_ slot: Int) -> CGFloat {
+        slot < origin ? frozen.centers[slot] : frozen.centers[slot + 1] - shift
+    }
+
+    func update(x: CGFloat, outside isOutside: Bool, canEnterFolders: Bool) {
+        dragX = x
+        if outside != isOutside { outside = isOutside }
+        let others = frozen.ids.count - 1
+        let zone = frozen.size * 0.32
+        func isFolder(_ slot: Int) -> Bool {
+            canEnterFolders && frozen.folders[slot < origin ? slot : slot + 1]
+        }
+        func margin(_ slot: Int) -> CGFloat {
+            min(frozen.widths[slot < origin ? slot : slot + 1] * 0.25, shift * 0.4)
+        }
+        var slot = target
+        while slot < others {
+            let center = compactCenter(slot) + shift
+            if x > center + (isFolder(slot) ? zone : -margin(slot)) { slot += 1 } else { break }
+        }
+        while slot > 0 {
+            let center = compactCenter(slot - 1)
+            if x < center + (isFolder(slot - 1) ? -zone : margin(slot - 1)) { slot -= 1 } else { break }
+        }
+        var folder: String? = nil
+        if slot < others, isFolder(slot), abs(x - compactCenter(slot) - shift) < zone {
+            folder = frozen.ids[slot < origin ? slot : slot + 1]
+        } else if slot > 0, isFolder(slot - 1), abs(x - compactCenter(slot - 1)) < zone {
+            folder = frozen.ids[slot - 1 < origin ? slot - 1 : slot]
+        }
+        if slot != target { target = slot }
+        if over != folder { over = folder }
+    }
+
+    func offset(_ index: Int) -> CGFloat {
+        if index == origin { return dragX - frozen.centers[index] }
+        if index < origin { return index >= target ? shift : 0 }
+        return index - 1 >= target ? 0 : -shift
+    }
+
+    func reset() {
+        dragged = nil
+        outside = false
+        over = nil
+        mouseX = nil
+        origin = 0
+        target = 0
     }
 }
 
@@ -821,37 +1035,41 @@ struct FolderView: View {
 
 struct DockView: View {
     @ObservedObject var model: DockModel
-    let onResize: () -> Void
-    let onSettings: () -> Void
-    let onFolder: (String?) -> Void
-
-    private var gap: CGFloat { model.gap }
-    private var zoom: CGFloat { CGFloat(model.zoom) }
-    private var tileHeight: CGFloat { min(56, max(36, model.appSize)) }
-    private var headroom: CGFloat { model.appSize * (zoom - 1) + 36 }
-    private var sideMargin: CGFloat { model.appSize * (zoom - 1) * 1.6 + 12 }
 
     var body: some View {
-        let items = model.rowItems
-        let mouse = model.dragged == nil ? model.mouseX : nil
-        let wave = Wave(items: items, size: model.appSize, zoom: zoom, gap: gap, mouse: mouse)
-        return HStack(alignment: .bottom, spacing: gap) {
-            leftWidgets.offset(x: -wave.left)
-            row(items, wave).zIndex(1)
-            rightWidgets.offset(x: wave.right)
+        DockRow(model: model, motion: model.motion, layout: model.layout, zoom: CGFloat(model.zoom))
+            .fixedSize()
+            .onChange(of: model.layoutKey) { model.onResize() }
+    }
+}
+
+struct DockRow: View {
+    let model: DockModel
+    @ObservedObject var motion: DockMotion
+    let layout: DockLayout
+    let zoom: CGFloat
+
+    private var headroom: CGFloat { layout.size * (zoom - 1) + 36 }
+    private var sideMargin: CGFloat { layout.size * (zoom - 1) * 1.6 + 12 }
+
+    var body: some View {
+        let dragging = motion.dragged != nil
+        let current = dragging ? motion.frozen : layout
+        let wave = Wave(current, zoom: zoom, mouse: dragging ? nil : motion.mouseX)
+        return HStack(alignment: .center, spacing: current.gap) {
+            ForEach(Array(current.ids.enumerated()), id: \.element) { index, id in
+                cell(id, index: index, layout: current, wave: wave)
+            }
         }
+        .padding(.top, headroom)
+        .contentShape(Rectangle())
+        .coordinateSpace(name: "row")
+        .onContinuousHover(coordinateSpace: .local) { phase in hover(phase) }
+        .padding(.top, -headroom)
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
-        .background {
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .fill(.ultraThinMaterial)
-                .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Color.white.opacity(0.2)))
-                .contentShape(Rectangle())
-                .contextMenu { Button("Réglages de MyDock…", action: onSettings) }
-                .padding(.leading, -wave.left)
-                .padding(.trailing, -wave.right)
-        }
-        .animation(.easeOut(duration: 0.12), value: model.mouseX)
+        .background { plate(wave) }
+        .animation(.interactiveSpring(response: 0.12, dampingFraction: 0.9), value: motion.mouseX)
         .dropDestination(for: URL.self) { urls, _ in
             urls.forEach { model.addApp($0) }
             return true
@@ -859,219 +1077,223 @@ struct DockView: View {
         .padding(.top, headroom)
         .padding(.horizontal, sideMargin)
         .padding(.bottom, 4)
-        .fixedSize()
-        .onChange(of: model.layoutKey) { onResize() }
     }
 
-    // Rangee d'icones
-    private func row(_ items: [RowItem], _ wave: Wave) -> some View {
-        HStack(alignment: .bottom, spacing: gap) {
-            ForEach(Array(items.enumerated()), id: \.element) { index, item in
-                cell(item, index: index, wave: wave)
-            }
-        }
-        .padding(.top, headroom)
-        .contentShape(Rectangle())
-        .coordinateSpace(name: "row")
-        .onContinuousHover(coordinateSpace: .local) { phase in
-            switch phase {
-            case .active(let point):
-                // On n'agrandit que si la souris est entree par le dock lui-meme
-                if model.mouseX != nil || point.y >= headroom - 6 { model.mouseX = point.x }
-            case .ended:
-                model.mouseX = nil
-            }
-        }
-        .padding(.top, -headroom)
-    }
-
-    @ViewBuilder
-    private func cell(_ item: RowItem, index: Int, wave: Wave) -> some View {
-        switch item {
-        case .app(let path, let pinned):
-            appIcon(path, pinned: pinned, index: index, wave: wave)
-        case .separator:
-            Rectangle().fill(Color.primary.opacity(0.25))
-                .frame(width: 1, height: model.appSize)
-                .offset(x: wave.offsets[index])
-        case .trash:
-            trash
-                .scaleEffect(wave.scales[index], anchor: .bottom)
-                .offset(x: wave.offsets[index])
+    private func hover(_ phase: HoverPhase) {
+        guard motion.dragged == nil else { return }
+        switch phase {
+        case .active(let point):
+            // On n'agrandit que si la souris est entree par le dock lui-meme
+            if motion.mouseX != nil || point.y >= headroom - 6 { motion.mouseX = point.x }
+        case .ended:
+            motion.mouseX = nil
         }
     }
 
-    private func isUnderMouse(_ index: Int, _ wave: Wave) -> Bool {
-        guard model.dragged == nil, let mouse = model.mouseX else { return false }
-        return abs(mouse - wave.centers[index]) <= (model.appSize + gap) / 2
+    private func plate(_ wave: Wave) -> some View {
+        RoundedRectangle(cornerRadius: 22, style: .continuous)
+            .fill(.ultraThinMaterial)
+            .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Color.white.opacity(0.2)))
+            .contentShape(Rectangle())
+            .contextMenu {
+                Button("Ajouter un séparateur") { model.addSeparator() }
+                Button("Réglages de MyDock…") { model.onSettings() }
+            }
+            .padding(.leading, -wave.left)
+            .padding(.trailing, -wave.right)
     }
 
-    private func appIcon(_ path: String, pinned: Bool, index: Int, wave: Wave) -> some View {
-        let running = !pinned || model.runningPinned.contains(path)
-        let dragging = model.dragged == path
-        let shift: CGFloat = dragging ? model.dragX - wave.centers[index] : wave.offsets[index]
-        let onTop = dragging || isUnderMouse(index, wave)
-        let name = model.name(path)
-        return decorated(path, name: name, running: running, index: index, wave: wave)
-            .background {
-                if model.dropFolder == path {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.accentColor.opacity(0.5))
-                }
-            }
-            .opacity(dragging && model.dragOutside ? 0.35 : 1)
+    private func isUnderMouse(_ index: Int, _ layout: DockLayout) -> Bool {
+        guard motion.dragged == nil, let mouse = motion.mouseX else { return false }
+        return abs(mouse - layout.centers[index]) <= (layout.widths[index] + layout.gap) / 2
+    }
+
+    private func cell(_ id: String, index: Int, layout: DockLayout, wave: Wave) -> some View {
+        let moving = motion.dragged == id
+        let hovered = isUnderMouse(index, layout)
+        let shift: CGFloat = motion.dragged == nil ? wave.offsets[index] : motion.offset(index)
+        let slide: Animation? = moving ? nil : Animation.easeOut(duration: 0.15)
+        return CellView(model: model, id: id, size: layout.size, width: layout.widths[index],
+                        scale: wave.scales[index], hovered: hovered, highlighted: motion.over == id)
+            .opacity(moving && motion.outside ? 0.35 : 1)
             .offset(x: shift)
-            .zIndex(onTop ? 1 : 0)
-            .onTapGesture { tap(path, running: running) }
-            .gesture(
-                DragGesture(minimumDistance: 6, coordinateSpace: .named("row"))
-                    .onChanged { value in
-                        guard pinned else { return }
-                        model.drag(path, to: value.location.x, outside: value.location.y < -30)
-                    }
+            .animation(slide, value: motion.target)
+            .zIndex(moving ? 2 : (hovered ? 1 : 0))
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 4, coordinateSpace: .named("row"))
+                    .onChanged { value in drag(id, value.location) }
                     .onEnded { _ in model.endDrag() }
             )
-            .dropDestination(for: URL.self) { urls, _ in
-                model.drop(urls, on: path)
-                return true
-            }
-            .contextMenu { menu(path, pinned: pinned, running: running) }
-            .accessibilityLabel(name)
-            .accessibilityAddTraits(.isButton)
-            .accessibilityAction { tap(path, running: running) }
     }
 
-    private func tap(_ path: String, running: Bool) {
-        if model.isFolder(path) {
-            onFolder(path)
-        } else {
-            onFolder(nil)
-            model.open(path, running: running)
+    private func drag(_ id: String, _ point: CGPoint) {
+        // Le trait devant les apps ouvertes est automatique, il ne se deplace pas
+        guard id != DockModel.extrasSeparator else { return }
+        if motion.dragged != id {
+            guard motion.begin(id, layout) else { return }
+            model.onFolder(nil)
+        }
+        motion.update(x: point.x, outside: point.y < -30, canEnterFolders: model.isApp(id))
+    }
+}
+
+// Un element du dock. Ne se redessine que si ses propres valeurs changent.
+struct CellView: View {
+    @ObservedObject var model: DockModel
+    let id: String
+    let size: CGFloat
+    let width: CGFloat
+    let scale: CGFloat
+    let hovered: Bool
+    let highlighted: Bool
+
+    var body: some View {
+        if model.isSeparator(id) {
+            separator
+        } else if model.isIcon(id) {
+            icon
+        } else if let widget = model.widgetKind(id) {
+            WidgetView(model: model, widget: widget, width: width, height: min(56, max(36, size)))
+                .contextMenu {
+                    Button("Masquer") { model.setWidget(widget, visible: false) }
+                    Button("Réglages de MyDock…") { model.onSettings() }
+                }
         }
     }
 
-    @ViewBuilder
-    private func menu(_ path: String, pinned: Bool, running: Bool) -> some View {
-        if model.isFolder(path) {
-            Button("Renommer…") {
-                if let name = Prompt.name("Nom du dossier", current: model.name(path)) { model.rename(path, name) }
-            }
-            Button("Défaire le dossier") { onFolder(nil); model.dissolve(path) }
-        } else {
-            Menu("Mettre dans un dossier") {
-                ForEach(model.folderIDs, id: \.self) { id in
-                    Button(model.name(id)) { model.move(path, into: id) }
-                }
-                Button("Nouveau dossier…") {
-                    if let name = Prompt.name("Nom du nouveau dossier") { model.createFolder(name, with: [path]) }
-                }
-            }
-            if pinned {
-                Button("Retirer du dock") { model.removeApp(path) }
-            } else {
-                Button("Garder dans le dock") { model.addApp(URL(fileURLWithPath: path)) }
-            }
-            Button("Afficher dans le Finder") {
-                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
-            }
-            if running { Button("Quitter l'app") { model.quitApp(path) } }
-        }
-        Divider()
-        Button("Réglages de MyDock…", action: onSettings)
-    }
-
-    private func bouncingImage(_ path: String, scale: CGFloat) -> some View {
-        let bouncing = model.launching == path
-        let lift: CGFloat = bouncing ? -14 : 0
-        let motion: Animation = bouncing
-            ? Animation.easeInOut(duration: 0.3).repeatForever(autoreverses: true)
-            : Animation.easeOut(duration: 0.2)
-        return Image(nsImage: model.icon(path))
-            .resizable()
-            .frame(width: model.appSize, height: model.appSize)
+    private var separator: some View {
+        Rectangle().fill(Color.primary.opacity(0.25))
+            .frame(width: 1, height: size)
+            .frame(width: width)
             .contentShape(Rectangle())
-            .overlay(alignment: .topTrailing) { BadgeView(label: model.badge(path), side: max(12, model.appSize * 0.38)) }
-            .scaleEffect(scale, anchor: .bottom)
-            .offset(y: lift)
-            .animation(motion, value: bouncing)
+            .contextMenu {
+                if id != DockModel.extrasSeparator {
+                    Button("Retirer le séparateur") { model.remove(id) }
+                }
+            }
     }
 
-    private func decorated(_ path: String, name: String, running: Bool, index: Int, wave: Wave) -> some View {
-        let scale = wave.scales[index]
-        let labelLift: CGFloat = -(model.appSize * (scale - 1)) - 28
-        return bouncingImage(path, scale: scale)
+    private var running: Bool { model.isRunning(id) }
+
+    private var icon: some View {
+        let label = model.name(id)
+        return bouncingImage
             .overlay(alignment: .bottom) {
                 Circle().fill(Color.primary.opacity(running ? 0.7 : 0))
                     .frame(width: 4, height: 4)
                     .offset(y: 7)
             }
             .overlay(alignment: .top) {
-                if isUnderMouse(index, wave) {
-                    Text(name)
-                        .font(.system(size: 12, weight: .medium))
-                        .lineLimit(1)
-                        .fixedSize()
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(.regularMaterial, in: Capsule())
-                        .offset(y: labelLift)
-                        .allowsHitTesting(false)
+                if hovered { bubble(label) }
+            }
+            .background {
+                if highlighted {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.accentColor.opacity(0.5))
+                        .padding(-4)
                 }
             }
-    }
-
-    private var trash: some View {
-        Image(nsImage: NSImage(named: NSImage.trashEmptyName) ?? NSImage())
-            .resizable()
-            .frame(width: model.appSize, height: model.appSize)
-            .contentShape(Rectangle())
-            .onTapGesture { model.openFolder(".Trash") }
+            .onTapGesture { model.activate(id) }
             .dropDestination(for: URL.self) { urls, _ in
-                NSWorkspace.shared.recycle(urls, completionHandler: nil)
+                model.drop(urls, on: id)
                 return true
             }
-            .accessibilityLabel("Corbeille")
+            .contextMenu { menu }
+            .accessibilityLabel(label)
             .accessibilityAddTraits(.isButton)
-            .accessibilityAction { model.openFolder(".Trash") }
+            .accessibilityAction { model.activate(id) }
     }
 
-    // Widgets
-    private var leftWidgets: some View {
-        HStack(spacing: gap) {
-            if model.shows(.clock) { clock }
-            if model.shows(.weather) { weather }
-        }
+    private var bouncingImage: some View {
+        let bouncing = model.launching == id
+        let lift: CGFloat = bouncing ? -14 : 0
+        let motion: Animation = bouncing
+            ? Animation.easeInOut(duration: 0.3).repeatForever(autoreverses: true)
+            : Animation.easeOut(duration: 0.2)
+        return Image(nsImage: model.icon(id))
+            .resizable()
+            .interpolation(.high)
+            .frame(width: size, height: size)
+            .contentShape(Rectangle())
+            .overlay(alignment: .topTrailing) {
+                BadgeView(label: model.badge(id), side: max(12, size * 0.38))
+            }
+            .scaleEffect(scale, anchor: .bottom)
+            .offset(y: lift)
+            .animation(motion, value: bouncing)
     }
 
-    private var rightWidgets: some View {
-        HStack(spacing: gap) {
-            if model.musicVisible { music }
-            if model.shows(.pomodoro) { pomodoro }
-            if model.batteryVisible { battery }
-            if model.shows(.downloads) {
-                tool("arrow.down.circle.fill", "Téléchargements") { model.openFolder("Downloads") }
-            }
-            if model.shows(.screenshot) {
-                tool("camera.viewfinder", "Capture d'écran") {
-                    model.open("/System/Applications/Utilities/Screenshot.app", running: true)
-                }
-            }
-        }
+    private func bubble(_ label: String) -> some View {
+        Text(label)
+            .font(.system(size: 12, weight: .medium))
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(.regularMaterial, in: Capsule())
+            .offset(y: -(size * (scale - 1)) - 28)
+            .allowsHitTesting(false)
     }
 
-    private func tool(_ symbol: String, _ label: String, _ action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Tile(width: DockWidget.downloads.width, height: tileHeight) {
-                Image(systemName: symbol).font(.system(size: 19))
+    @ViewBuilder
+    private var menu: some View {
+        if let widget = model.widgetKind(id) {
+            Button("Masquer") { model.setWidget(widget, visible: false) }
+        } else if model.isFolder(id) {
+            Button("Renommer…") {
+                if let name = Prompt.name("Nom du dossier", current: model.name(id)) { model.rename(id, name) }
+            }
+            Button("Défaire le dossier") { model.onFolder(nil); model.dissolve(id) }
+        } else {
+            appMenu
+        }
+        Divider()
+        Button("Ajouter un séparateur") { model.addSeparator(after: id) }
+        Button("Réglages de MyDock…") { model.onSettings() }
+    }
+
+    @ViewBuilder
+    private var appMenu: some View {
+        Menu("Mettre dans un dossier") {
+            ForEach(model.folderIDs, id: \.self) { folder in
+                Button(model.name(folder)) { model.move(id, into: folder) }
+            }
+            Button("Nouveau dossier…") {
+                if let name = Prompt.name("Nom du nouveau dossier") { model.createFolder(name, with: [id]) }
             }
         }
-        .buttonStyle(.plain)
-        .help(label)
-        .accessibilityLabel(label)
+        if model.items.contains(id) {
+            Button("Retirer du dock") { model.remove(id) }
+        } else {
+            Button("Garder dans le dock") { model.addApp(URL(fileURLWithPath: id)) }
+        }
+        Button("Afficher dans le Finder") {
+            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: id)])
+        }
+        if running { Button("Quitter l'app") { model.quitApp(id) } }
+    }
+}
+
+struct WidgetView: View {
+    @ObservedObject var model: DockModel
+    let widget: DockWidget
+    let width: CGFloat
+    let height: CGFloat
+
+    var body: some View {
+        switch widget {
+        case .clock: clock
+        case .weather: weather
+        case .music: music
+        case .pomodoro: pomodoro
+        case .battery: battery
+        default: EmptyView()
+        }
     }
 
     private var clock: some View {
-        TimelineView(.periodic(from: Date(), by: 1)) { context in
-            Tile(width: DockWidget.clock.width, height: tileHeight) {
+        TimelineView(.everyMinute) { context in
+            Tile(width: width, height: height) {
                 VStack(spacing: 0) {
                     Text(context.date, format: .dateTime.hour().minute())
                         .font(.system(size: 17, weight: .semibold, design: .rounded))
@@ -1086,7 +1308,7 @@ struct DockView: View {
     }
 
     private var weather: some View {
-        Tile(width: DockWidget.weather.width, height: tileHeight) {
+        Tile(width: width, height: height) {
             HStack(spacing: 5) {
                 Image(systemName: model.weatherSymbol).symbolRenderingMode(.multicolor)
                 Text(model.temperature).font(.system(size: 15, weight: .medium, design: .rounded))
@@ -1096,7 +1318,7 @@ struct DockView: View {
     }
 
     private var music: some View {
-        Tile(width: model.musicWidth, height: tileHeight) {
+        Tile(width: width, height: height) {
             HStack(spacing: 10) {
                 if !model.compact {
                     VStack(alignment: .leading, spacing: 1) {
@@ -1128,7 +1350,7 @@ struct DockView: View {
     private var pomodoro: some View {
         Button { model.togglePomodoro() } label: {
             TimelineView(.periodic(from: Date(), by: 1)) { context in
-                Tile(width: DockWidget.pomodoro.width, height: tileHeight) {
+                Tile(width: width, height: height) {
                     HStack(spacing: 5) {
                         Image(systemName: model.pomodoroEnd == nil ? "timer" : "stop.fill")
                             .foregroundStyle(.orange)
@@ -1151,7 +1373,7 @@ struct DockView: View {
     }
 
     private var battery: some View {
-        Tile(width: DockWidget.battery.width, height: tileHeight) {
+        Tile(width: width, height: height) {
             HStack(spacing: 5) {
                 Image(systemName: model.charging ? "bolt.fill" : "battery.75percent")
                     .foregroundStyle((model.battery ?? 100) <= 20 && !model.charging ? Color.red : Color.green)
@@ -1189,9 +1411,16 @@ struct SettingsView: View {
                 Stepper("Durée du Pomodoro : \(model.pomodoroMinutes) min",
                         value: $model.pomodoroMinutes, in: 5...90, step: 5)
             }
+            Section("Pastilles de notification") {
+                Text(model.trusted
+                     ? "Autorisation accordée. \(model.badges.count) app(s) avec une pastille en ce moment."
+                     : "Autorisation manquante : active MyDock dans Réglages Système > Confidentialité et sécurité > Accessibilité.")
+                Button("Redemander l'autorisation") { model.repairAccess() }
+            }
             Section("Apps") {
                 ForEach(model.apps, id: \.self) { path in appRow(path) }
                 Button("Ajouter une app…", action: onAdd)
+                Button("Ajouter un séparateur") { model.addSeparator() }
                 Button("Ranger par dossiers (Musique, Archi, Adobe)") { model.arrange() }
                 Button("Remettre dans l'ordre du Dock d'Apple") { model.restoreOrder() }
                 Button("Reprendre les apps du Dock d'Apple (efface les dossiers)") { model.importAppleDock() }
@@ -1212,7 +1441,7 @@ struct SettingsView: View {
             Button { model.shift(path, by: 1) } label: { Image(systemName: "chevron.down") }
                 .disabled(model.apps.last == path)
                 .accessibilityLabel("Descendre")
-            Button { model.removeApp(path) } label: { Image(systemName: "minus.circle.fill").foregroundStyle(.red) }
+            Button { model.remove(path) } label: { Image(systemName: "minus.circle.fill").foregroundStyle(.red) }
                 .accessibilityLabel("Retirer")
         }
         .buttonStyle(.borderless)
@@ -1364,12 +1593,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
 
         if let screen = NSScreen.screens.first { model.screenWidth = screen.visibleFrame.width }
-        hosting = ClickThroughHostingView(rootView: DockView(
-            model: model,
-            onResize: { [weak self] in DispatchQueue.main.async { self?.layoutPanel() } },
-            onSettings: { [weak self] in self?.openSettings() },
-            onFolder: { [weak self] id in self?.showFolder(id) }
-        ))
+        model.onResize = { [weak self] in DispatchQueue.main.async { self?.layoutPanel() } }
+        model.onSettings = { [weak self] in self?.openSettings() }
+        model.onFolder = { [weak self] id in self?.showFolder(id) }
+        hosting = ClickThroughHostingView(rootView: DockView(model: model))
         hosting.sizingOptions = [.intrinsicContentSize]
         panel.contentView = hosting
 
@@ -1399,6 +1626,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // Masquage automatique : revient quand la souris touche le bas de l'ecran
     @objc private func checkAutoHide() {
         guard let screen = NSScreen.screens.first, panel.isVisible else { return }
+        // Filet de securite : un glisser interrompu par le systeme se termine quand meme
+        if model.motion.dragged != nil, NSEvent.pressedMouseButtons == 0 { model.endDrag() }
         let mouse = NSEvent.mouseLocation
         if !model.autoHide {
             if tucked { setTucked(false) }
@@ -1411,7 +1640,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         let zone = NSRect(x: panel.frame.minX, y: screen.frame.minY - 1,
                           width: panel.frame.width, height: panel.frame.maxY - screen.frame.minY + 1)
-        if zone.contains(mouse) || model.dragged != nil || folderPanel != nil {
+        if zone.contains(mouse) || model.motion.dragged != nil || folderPanel != nil {
             awaySince = nil
         } else if let since = awaySince {
             if Date().timeIntervalSince(since) > 0.6 { setTucked(true) }
@@ -1438,7 +1667,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let size = view.fittingSize
         let area = screen.visibleFrame
         let x = min(max(area.minX + 8, NSEvent.mouseLocation.x - size.width / 2), area.maxX - size.width - 8)
-        let y = panel.frame.minY + max(56, model.appSize) + 36
+        let y = panel.frame.minY + max(56, model.layout.size) + 36
         let window = NSPanel(contentRect: NSRect(x: x, y: y, width: size.width, height: size.height),
                              styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         window.level = .popUpMenu
