@@ -3,7 +3,7 @@
 # Installe uniquement dans ~/Applications/MyDock.app
 # Desinstaller : quitter MyDock (le Dock d'Apple revient) puis mettre ce fichier .app a la corbeille.
 set -euo pipefail
-BUILD=13
+BUILD=14
 
 if [ "$(uname)" != "Darwin" ]; then
   echo "Ce script fonctionne uniquement sur un Mac."; exit 1
@@ -777,17 +777,63 @@ final class DockModel: ObservableObject {
 
     // Ouvrir
     func open(_ path: String, running: Bool) {
-        if running {
-            unminimize(path)
-        } else {
+        guard running else {
             launching = path
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) { [weak self] in
                 if self?.launching == path { self?.launching = nil }
             }
+            openDirectly(path)
+            return
         }
+        pressTile(path)
+    }
+
+    private func openDirectly(_ path: String) {
         NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: path),
-                                           configuration: NSWorkspace.OpenConfiguration(),
-                                           completionHandler: nil)
+                                           configuration: NSWorkspace.OpenConfiguration()) { _, error in
+            guard error != nil else { return }
+            // Deuxieme essai par la commande du systeme
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+            process.arguments = ["-a", path]
+            do { try process.run() } catch { NSLog("MyDock : ouverture impossible : \(error)") }
+        }
+    }
+
+    // App deja ouverte : on clique sur sa case dans le Dock d'Apple, meme cache.
+    // Lui seul sait changer de bureau, ressortir une fenetre reduite ou rouvrir une fenetre.
+    private func pressTile(_ path: String) {
+        guard trusted,
+              let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first else {
+            openDirectly(path)
+            return
+        }
+        let pid = dock.processIdentifier
+        let id = bundleID(path)
+        badgeQueue.async { [weak self] in
+            let tiles = DockModel.readTiles(pid)
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                guard let tile = tiles.first(where: { self.bundleID($0.path) == id }),
+                      AXUIElementPerformAction(tile.element, "AXPress" as CFString) == .success else {
+                    self.unminimize(path)
+                    self.openDirectly(path)
+                    return
+                }
+            }
+        }
+    }
+
+    private static func readTiles(_ pid: pid_t) -> [(path: String, element: AXUIElement)] {
+        let dock = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(dock, 1)
+        var result: [(path: String, element: AXUIElement)] = []
+        for list in (attribute(dock, "AXChildren") as? [AXUIElement]) ?? [] {
+            for item in (attribute(list, "AXChildren") as? [AXUIElement]) ?? [] {
+                if let url = attribute(item, "AXURL") as? URL { result.append((path: url.path, element: item)) }
+            }
+        }
+        return result
     }
 
     // Si toutes les fenetres de l'app sont reduites, un clic en ressort une
@@ -2331,7 +2377,13 @@ extension DockModel {
             return shows(widget)
         }
         let inside = folderIDs.map { folders[$0]?.apps.joined(separator: ",") ?? "" }
-        return "\(shown)|\(inside)|\(Int(size))|\(settings)|\(Int(screenWidth))|\(alignDock)"
+        // Largeur des widgets affiches : elle decale les apps quand la musique apparait, par exemple
+        let current = layout
+        var fixed: CGFloat = 0
+        for index in current.ids.indices where !current.magnifies[index] && current.ids[index] != DockModel.extrasSeparator {
+            fixed += current.widths[index]
+        }
+        return "\(shown)|\(inside)|\(Int(current.size))|\(Int(fixed / 24))|\(Int(screenWidth))|\(alignDock)"
     }
 
     func dockPlan() -> DockPlan? {
@@ -2374,9 +2426,10 @@ extension DockModel {
 
     // Compare la place reelle des cases a la place voulue, et corrige les rapports.
     // Repond vrai s'il faut appliquer un nouveau plan.
-    func measureDock(_ plan: DockPlan, screenMiddle: CGFloat, done: @escaping (Bool) -> Void) {
+    func measureDock(_ plan: DockPlan, screenMiddle: CGFloat, round: Int, done: @escaping (Bool, CGFloat) -> Void) {
         guard let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first else {
-            done(false)
+            report("Dock introuvable", round)
+            done(false, 0)
             return
         }
         let pid = dock.processIdentifier
@@ -2389,22 +2442,37 @@ extension DockModel {
                 let pairs = plan.targets.compactMap { target in
                     real[target.id].map { (offset: $0.x - screenMiddle - target.x, width: $0.width) }
                 }
-                guard pairs.count > 1 else { done(false); return }
+                guard pairs.count > 1 else {
+                    self.report("cases lues : \(frames.count), reconnues : \(pairs.count)", round)
+                    done(false, 0)
+                    return
+                }
                 let width = pairs.map { $0.width }.sorted()[pairs.count / 2]
                 let offset = pairs.map { $0.offset }.sorted()[pairs.count / 2]
-                NSLog("MyDock : alignement, case %.1f pour %.1f, ecart %.1f", width, plan.pitch, offset)
-                guard width > 5 else { done(false); return }
+                let edges = [pairs.first, pairs.last].compactMap { $0 }.map { Int($0.offset) }
+                let raw = frames.prefix(3).map { "\(Int($0.x))/\(Int($0.width))" }
+                self.report(String(format: "case %.1f voulue %.1f, ecart %.1f", width, plan.pitch, offset)
+                            + ", bords \(edges), brut \(raw), milieu \(Int(screenMiddle)), cases \(frames.count)", round)
+                guard width > 5 else { done(false, 0); return }
                 var changed = false
-                if abs(width / plan.pitch - 1) > 0.02 {
+                if abs(width / plan.pitch - 1) > 0.008, round < 3 {
                     DockAligner.tileRatio *= Double(plan.pitch / width)
                     changed = true
-                } else if abs(offset) > plan.pitch * 0.3 {
+                }
+                if abs(offset) > plan.pitch * 0.3 {
                     DockAligner.rightUnits -= Double(2 * offset / plan.pitch)
                     changed = true
                 }
-                done(changed)
+                done(changed, abs(offset) <= plan.pitch * 0.35 ? offset : 0)
             }
         }
+    }
+
+    // Garde les dernieres mesures dans les reglages de l'app, pour pouvoir comprendre un decalage
+    private func report(_ text: String, _ round: Int) {
+        var list = UserDefaults.standard.stringArray(forKey: "alignReport") ?? []
+        list.append("\(Date()) v\(Updater.build) essai \(round) : \(text)")
+        UserDefaults.standard.set(Array(list.suffix(12)), forKey: "alignReport")
     }
 
     private static func readFrames(_ pid: pid_t) -> [(path: String, x: CGFloat, width: CGFloat)] {
@@ -2475,6 +2543,11 @@ enum AppleDock {
             store.set(tiles, forKey: "savedTiles")
             store.synchronize()
         }
+        // L'agrandissement au survol deplacerait les cases du Dock cache
+        if store.object(forKey: "savedMagnification") == nil {
+            store.set((read("magnification") as? NSNumber)?.boolValue ?? false, forKey: "savedMagnification")
+        }
+        write("magnification", NSNumber(value: false))
         CFPreferencesSetAppValue("persistent-apps" as CFString, plan.tiles as CFArray, domain)
         write("tilesize", NSNumber(value: plan.tileSize))
         write("show-recents", NSNumber(value: false))
@@ -2487,6 +2560,10 @@ enum AppleDock {
         let size = store.double(forKey: "savedTileSize")
         write("tilesize", size > 0 ? NSNumber(value: size) : nil)
         write("show-recents", NSNumber(value: store.bool(forKey: "savedRecents")))
+        if store.object(forKey: "savedMagnification") != nil {
+            write("magnification", NSNumber(value: store.bool(forKey: "savedMagnification")))
+            store.removeObject(forKey: "savedMagnification")
+        }
         CFPreferencesAppSynchronize(domain)
         store.removeObject(forKey: "savedTiles")
     }
@@ -2572,6 +2649,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var pendingKey = ""
     private var alignRounds = 0
     private var currentPlan: DockPlan?
+    private var alignShift: CGFloat = 0
     private var folderPanel: NSPanel?
     private var folderShown: String?
     private var clickMonitor: Any?
@@ -2607,7 +2685,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.start()
         layoutPanel()
         panel.orderFrontRegardless()
-        if AppleDock.wanted { hideAppleDock() }
+        // Laisse le temps a la musique et aux apps ouvertes d'apparaitre avant d'aligner
+        if AppleDock.wanted { perform(#selector(startReplacing), with: nil, afterDelay: 2.5) }
         let watcher = Timer(timeInterval: 0.12, target: self, selector: #selector(checkAutoHide), userInfo: nil, repeats: true)
         RunLoop.main.add(watcher, forMode: .common)
         let follower = Timer(timeInterval: 5, target: self, selector: #selector(followChanges), userInfo: nil, repeats: true)
@@ -2734,7 +2813,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settingsWindow?.makeKeyAndOrderFront(nil)
     }
 
+    @objc private func startReplacing() {
+        if AppleDock.wanted { hideAppleDock() }
+    }
+
     private func hideAppleDock() {
+        alignShift = 0
         alignedKey = model.alignKey
         pendingKey = alignedKey
         alignRounds = 0
@@ -2751,16 +2835,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // Mesure le resultat et corrige, trois fois au plus
     @objc private func checkAlignment() {
-        guard AppleDock.wanted, let plan = currentPlan, alignRounds < 3 else { return }
+        guard AppleDock.wanted, let plan = currentPlan, let screen = NSScreen.screens.first else { return }
         alignRounds += 1
-        model.measureDock(plan, screenMiddle: panel.frame.midX) { [weak self] again in
-            DispatchQueue.main.async { if again { self?.applyPlan() } }
+        let round = alignRounds
+        model.measureDock(plan, screenMiddle: screen.visibleFrame.midX, round: round) { [weak self] again, rest in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if again && round < 4 {
+                    self.applyPlan()
+                } else {
+                    // Le petit reste (moins d'une demi-case) est rattrape en decalant MyDock
+                    self.alignShift = rest
+                    self.layoutPanel()
+                }
+            }
         }
     }
 
     // Apres un changement dans MyDock, attend qu'il soit termine avant de realigner
     @objc private func followChanges() {
-        guard AppleDock.wanted, panel.isVisible, model.motion.dragged == nil, folderPanel == nil else { return }
+        guard AppleDock.wanted, !alignedKey.isEmpty, panel.isVisible, model.motion.dragged == nil, folderPanel == nil else { return }
         let key = model.alignKey
         if key != alignedKey && key == pendingKey { hideAppleDock() }
         pendingKey = key
@@ -2784,7 +2878,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hosting.layoutSubtreeIfNeeded()
         let size = hosting.fittingSize
         let area = screen.visibleFrame
-        panel.setFrame(NSRect(x: area.midX - size.width / 2, y: area.minY + 4,
+        let shift = AppleDock.wanted && model.alignDock ? alignShift : 0
+        panel.setFrame(NSRect(x: area.midX - size.width / 2 + shift, y: area.minY + 4,
                               width: size.width, height: size.height), display: true)
     }
 
