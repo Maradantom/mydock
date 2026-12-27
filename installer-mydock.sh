@@ -3,8 +3,8 @@
 # Installe uniquement dans ~/Applications/MyDock.app
 # Desinstaller : quitter MyDock (le Dock d'Apple revient) puis mettre ce fichier .app a la corbeille.
 set -euo pipefail
-BUILD=20
-VERSION=1.6
+BUILD=21
+VERSION=1.7
 
 if [ "$(uname)" != "Darwin" ]; then
   echo "Ce script fonctionne uniquement sur un Mac."; exit 1
@@ -997,38 +997,46 @@ final class DockModel: ObservableObject {
     // Espace autour du fond d'un widget (les icones d'apps ont deja le leur dans leur image)
     static let widgetInset: CGFloat = 4
 
+    // Le dock peut aller d'un bord a l'autre, avec 8 points de marge comme en bas
+    private var roomLength: CGFloat { screenWidth - 16 }
+
     // Longueur a l'echelle 1, avec une place gardee pour les autres apps ouvertes
     private func baseLength(compact: Bool) -> CGFloat {
-        let reserved = max(0, extraSlots - (showsOpenApps ? extraApps.count : 0))
+        // Inutile quand la taille change en direct : le dock remplit alors toujours l'ecran
+        let reserved = AppleDock.canResizeLive ? 0 : max(0, extraSlots - (showsOpenApps ? extraApps.count : 0))
         var total: CGFloat = 20 + CGFloat(reserved) * (DockModel.baseIcon + DockModel.baseGap)
         for id in display { total += (isIcon(id) ? DockModel.baseIcon : baseWidth(id, compact: compact)) + DockModel.baseGap }
         return total
     }
 
-    private func baseWidth(_ id: String, compact: Bool) -> CGFloat {
+    fileprivate func baseWidth(_ id: String, compact: Bool) -> CGFloat {
         guard let widget = widgetKind(id) else { return 13 }
         return (side.vertical ? tileLength(widget) : tileWidth(widget, compact: compact)) + 2 * DockModel.widgetInset
     }
 
     // Echelle choisie, limitee par la place a l'ecran. Le titre de la musique ne disparait qu'en dernier recours.
-    private var fitting: (unit: CGFloat, compact: Bool) {
+    private var fitting: (unit: CGFloat, compact: Bool, rest: CGFloat) {
         let wanted = CGFloat(size) / DockModel.baseIcon
-        var room = (screenWidth - 70) / baseLength(compact: false)
+        var room = roomLength / baseLength(compact: false)
         var compact = false
         if settings.musicTitle && musicVisible && !side.vertical && room < min(wanted, 0.55) {
             compact = true
-            room = (screenWidth - 70) / baseLength(compact: true)
+            room = roomLength / baseLength(compact: true)
         }
         // Pas entier, comme les cases du Dock d'Apple
         let step = DockModel.baseIcon + DockModel.baseGap
-        return (unit: max(24, (step * min(wanted, room)).rounded(.down)) / step, compact: compact)
+        let unit = max(24, (step * min(wanted, room)).rounded(.down)) / step
+        // Au maximum, le reste de l'arrondi va aux widgets : aucun vide sur les cotes
+        let length = (baseLength(compact: compact) - DockModel.baseGap) * unit
+        let rest = wanted >= room ? min(60, max(0, roomLength - length)) : 0
+        return (unit: unit, compact: compact, rest: rest)
     }
 
     var compact: Bool { fitting.compact }
 
     // Au-dela, le dock ne tiendrait plus sur l'ecran
     var maxSize: Double {
-        let room = Double((screenWidth - 70) / baseLength(compact: false) * DockModel.baseIcon)
+        let room = Double(roomLength / baseLength(compact: false) * DockModel.baseIcon)
         return max(20, min(128, room))
     }
 
@@ -1052,16 +1060,20 @@ final class DockModel: ObservableObject {
         let tiles = ids.contains { !isIcon($0) && !isSeparator($0) }
         // Epaisseur : une colonne plus large quand il y a des widgets sur le cote
         result.cross = tiles && side.vertical ? 64 * unit : result.size
+        let tileCount = ids.filter { !isIcon($0) && !isSeparator($0) }.count
+        let bonus = tileCount > 0 ? choice.rest / CGFloat(tileCount) : 0
         var x: CGFloat = 0
         for id in ids {
             let icon = isIcon(id)
-            let width = icon ? result.size : baseWidth(id, compact: tight) * unit
+            let width = icon ? result.size : baseWidth(id, compact: tight) * unit + (isSeparator(id) ? 0 : bonus)
             result.widths.append(width)
             result.magnifies.append(icon)
             result.zones.append(isFolder(id) ? result.size * 0.32 : (isApp(id) ? result.size * 0.25 : 0))
             result.centers.append(x + width / 2)
             x += width + result.gap
         }
+        // Place restante de chaque cote pour la vague, jusqu'au bord de l'ecran
+        result.room = max(0, (screenWidth - (x - result.gap) - 20 * unit) / 2 - 2)
         return result
     }
 
@@ -1853,6 +1865,7 @@ struct DockLayout {
     var side = DockSide.bottom
     var cross: CGFloat = 46     // epaisseur du contenu
     var unit: CGFloat = 1       // echelle de tout le dock
+    var room: CGFloat = 0       // place libre de chaque cote
     var ids: [String] = []
     var widths: [CGFloat] = []
     var magnifies: [Bool] = []
@@ -1910,6 +1923,12 @@ struct Wave {
         }
         left = fixed
         right = total(upTo: .greatestFiniteMagnitude) - fixed
+        // Dock plein ecran : la vague se resserre au lieu de pousser les bords hors de l'ecran
+        let pressLeft = left > layout.room ? layout.room / left : 1
+        let pressRight = right > layout.room ? layout.room / right : 1
+        for index in 0..<count { offsets[index] *= offsets[index] < 0 ? pressLeft : pressRight }
+        left *= pressLeft
+        right *= pressRight
     }
 }
 
@@ -3137,7 +3156,7 @@ extension DockModel {
         let current = layout
         var fixed: CGFloat = 0
         for index in current.ids.indices where !current.magnifies[index] && current.ids[index] != DockModel.extrasSeparator {
-            fixed += current.widths[index] / current.unit
+            fixed += baseWidth(current.ids[index], compact: false)
         }
         // La taille se change en direct ; elle ne compte que si ce n'est pas possible sur ce Mac
         let pitch = AppleDock.canResizeLive ? 0 : Int(current.size + current.gap)
@@ -4031,7 +4050,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hosting.layoutSubtreeIfNeeded()
         let size = hosting.fittingSize
         let area = screen.visibleFrame
-        let shift = AppleDock.wanted && model.alignDock ? alignShift : 0
+        let limit = model.layout.room
+        let shift = AppleDock.wanted && model.alignDock ? min(limit, max(-limit, alignShift)) : 0
         let base = AppleDock.covered ? screen.frame : area
         var origin = NSPoint.zero
         switch side {
