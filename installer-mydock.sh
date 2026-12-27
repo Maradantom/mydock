@@ -3,8 +3,8 @@
 # Installe uniquement dans ~/Applications/MyDock.app
 # Desinstaller : quitter MyDock (le Dock d'Apple revient) puis mettre ce fichier .app a la corbeille.
 set -euo pipefail
-BUILD=17
-VERSION=1.3
+BUILD=18
+VERSION=1.4
 
 if [ "$(uname)" != "Darwin" ]; then
   echo "Ce script fonctionne uniquement sur un Mac."; exit 1
@@ -316,8 +316,9 @@ extension DockModel {
     var temperature: String { weatherNow.map { degreesText($0.degrees) } ?? "--" }
     var weatherSymbol: String { DockModel.symbol(for: weatherNow?.code ?? 3) }
 
-    var weatherDetail: String {
-        guard let now = weatherNow else { return "" }
+    var weatherDetail: String { weatherNow.map { weatherText(for: $0) } ?? "" }
+
+    private func weatherText(for now: WeatherNow) -> String {
         var parts: [String] = []
         if settings.weatherCondition { parts.append(tr(DockModel.condition(for: now.code))) }
         if settings.weatherRange, let low = now.low, let high = now.high {
@@ -329,6 +330,20 @@ extension DockModel {
             parts.append("\(Int((imperial ? wind / 1.609 : wind).rounded())) " + (imperial ? "mph" : "km/h"))
         }
         return parts.joined(separator: " · ")
+    }
+
+    // Largeur de la deuxieme ligne pour le temps le plus long a ecrire : le widget garde ainsi sa taille
+    private var weatherSample: CGFloat {
+        guard var now = weatherNow else { return 0 }
+        let imperial = settings.weatherUnits == "imperial"
+        now.high = now.high.map { _ in imperial ? 38 : -10 }
+        now.low = now.low.map { _ in imperial ? 38 : -10 }
+        now.feels = now.feels.map { _ in imperial ? 38 : -10 }
+        now.wind = now.wind.map { _ in 100 }
+        return [0, 1, 45, 51, 61, 80, 71, 95, 3].map { code -> CGFloat in
+            now.code = code
+            return DockModel.textWidth(weatherText(for: now), 10)
+        }.max() ?? 0
     }
 
     static func condition(for code: Int) -> String {
@@ -346,7 +361,8 @@ extension DockModel {
     }
 
     var batteryTimeText: String {
-        guard settings.batteryTime, let minutes = batteryMinutes, minutes > 0 else { return "" }
+        guard settings.batteryTime else { return "" }
+        guard let minutes = batteryMinutes, minutes > 0 else { return "– h –" }
         return String(format: "%d h %02d", minutes / 60, minutes % 60)
     }
 
@@ -359,7 +375,7 @@ extension DockModel {
         case .weather: return weatherDetail.isEmpty ? 32 : 44
         case .music: return 34
         case .battery: return (settings.batteryStyle == "ring" ? 44 : 30) + (batteryTimeText.isEmpty ? 0 : 14)
-        case .pomodoro: return chronoPaused ? 50 : 32
+        case .pomodoro: return 50
         default: return 0
         }
     }
@@ -376,70 +392,99 @@ extension DockModel {
             let spare: CGFloat = time.hasSuffix("M") ? 12 : 4
             return max(64, max(DockModel.textWidth(time, 17, .semibold) + spare, detail) + 20)
         case .weather:
-            let first = DockModel.textWidth(temperature, 15, .medium) + 30
-            return max(68, max(first, DockModel.textWidth(weatherDetail, 10)) + 22)
+            let first = DockModel.textWidth(settings.weatherUnits == "imperial" ? "100°" : "-10°", 15, .medium) + 30
+                return max(68, max(first, weatherSample) + 22)
         case .music:
             return 38 + (settings.musicSkip ? 56 : 0) + (settings.musicTitle && !compact ? 136 : 0)
         case .battery:
-            let time = batteryTimeText.isEmpty ? 0 : DockModel.textWidth(batteryTimeText, 11) + 6
+            let time = batteryTimeText.isEmpty ? 0 : DockModel.textWidth("00 h 00", 11) + 6
             if settings.batteryStyle == "ring" { return 56 + time }
             let percent = settings.batteryPercent ? DockModel.textWidth("100%", 13, .medium) + 5 : 0
             return 44 + percent + time
         case .pomodoro:
-            return (chronoTotal >= 3600 ? 104 : 86) + (chronoPaused ? 22 : 0)
+            return 108
         default:
             return 0
         }
     }
 
-    // Element sous la souris, pour le clic droit
-    func itemUnderMouse() -> String? {
-        guard let mouse = motion.mouseX else { return nil }
+    // Element a cette place de la rangee, pour le clic droit
+    func item(at position: CGFloat) -> String? {
         let current = layout
-        for index in current.ids.indices where abs(mouse - current.centers[index]) <= current.widths[index] / 2 {
+        for index in current.ids.indices where abs(position - current.centers[index]) <= current.widths[index] / 2 + 1 {
             return current.ids[index]
         }
         return nil
     }
 
     // Vrai menu du Dock d'Apple, avec toutes les fenetres de l'app
-    func showNativeMenu(_ path: String) {
-        guard let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first else { return }
+    func showNativeMenu(_ path: String, missing: @escaping () -> Void) {
+        guard let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first else {
+            missing()
+            return
+        }
         let pid = dock.processIdentifier
         let id = bundleID(path)
         // Le dock revient au repos et n'en bouge plus : la fleche du menu tombe ainsi sur l'icone
         motion.locked = true
         motion.mouseX = nil
-        menuQueue.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+        menuTicket += 1
+        let ticket = menuTicket
+        let before = DockModel.dockWindows(pid)
+        badgeQueue.asyncAfter(deadline: .now() + 0.12) { [weak self] in
             let tiles = DockModel.readTiles(pid)
             DispatchQueue.main.async {
-                guard let self = self else { return }
+                guard let self = self, self.menuTicket == ticket else { return }
                 guard let tile = tiles.first(where: { self.bundleID($0.path) == id }) else {
-                    self.motion.release()
+                    self.motion.locked = false
+                    self.onUnlock()
+                    missing()
                     return
                 }
                 let element = tile.element
-                // L'appel peut attendre la fermeture du menu : jamais sur le fil principal
-                self.menuQueue.async { _ = AXUIElementPerformAction(element, "AXShowMenu" as CFString) }
-                self.waitForMenu(pid, seen: false, tries: 0)
+                // L'appel peut attendre la fermeture du menu : une file a part, jamais le fil principal
+                DispatchQueue.global(qos: .userInitiated).async {
+                    _ = AXUIElementPerformAction(element, "AXShowMenu" as CFString)
+                }
+                self.waitForMenu(pid, before: before, ticket: ticket, seen: false, tries: 0)
             }
         }
     }
 
+    // Fenetres du Dock d'Apple a l'ecran : un menu ouvert en ajoute une
+    private static func dockWindows(_ pid: pid_t) -> Set<Int> {
+        let windows = (CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]]) ?? []
+        let mine = windows.filter { ($0[kCGWindowOwnerPID as String] as? Int) == Int(pid) && (($0[kCGWindowLayer as String] as? Int) ?? 0) > 20 }
+        return Set(mine.compactMap { $0[kCGWindowNumber as String] as? Int })
+    }
+
     // Libere le dock quand le menu d'Apple se ferme
-    private func waitForMenu(_ pid: pid_t, seen: Bool, tries: Int) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-            guard let self = self else { return }
-            let windows = (CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]]) ?? []
-            let open = windows.contains { window in
-                (window[kCGWindowOwnerPID as String] as? Int) == Int(pid) && (window[kCGWindowLayer as String] as? Int) == 101
-            }
-            if open || (!seen && tries < 10) {
-                self.waitForMenu(pid, seen: seen || open, tries: tries + 1)
+    private func waitForMenu(_ pid: pid_t, before: Set<Int>, ticket: Int, seen: Bool, tries: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+            guard let self = self, self.menuTicket == ticket else { return }
+            let open = !DockModel.dockWindows(pid).subtracting(before).isEmpty
+            if open || (!seen && tries < 16) {
+                self.waitForMenu(pid, before: before, ticket: ticket, seen: seen || open, tries: tries + 1)
             } else {
-                self.motion.release()
+                self.motion.locked = false
+                self.onUnlock()
+                // "Garder dans le Dock" ou "Supprimer du Dock" choisi dans ce menu : MyDock fait pareil
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in self?.followNativeMenu() }
             }
         }
+    }
+
+    private func followNativeMenu() {
+        guard let planned = AppleDock.planned else { return }
+        let now = Set(AppleDock.currentPaths().map { bundleID($0) })
+        let wanted = Set(planned.map { bundleID($0) })
+        guard !now.isEmpty else { return }
+        let gone = wanted.subtracting(now)
+        if gone.count == 1, let id = gone.first, let path = items.first(where: { isApp($0) && bundleID($0) == id }) {
+            remove(path)
+        }
+        for path in AppleDock.currentPaths() where !wanted.contains(bundleID(path)) { addApp(URL(fileURLWithPath: path)) }
+        AppleDock.planned = AppleDock.currentPaths()
     }
 
     // Nom de l'app dans la langue choisie (le nom du fichier est souvent en anglais)
@@ -802,6 +847,8 @@ final class DockModel: ObservableObject {
     @Published var panelX: CGFloat = 0
     var wallpaperKey = ""
     var iconTicket = 0
+    var menuTicket = 0
+    var onUnlock: () -> Void = {}
     private var weatherRetry = false
     private var iconDay = 0
     // Le Dock d'Apple est affiche derriere MyDock, qui le recouvre
@@ -824,6 +871,7 @@ final class DockModel: ObservableObject {
     @Published var runningPinned: Set<String> = []
     @Published var extraApps: [String] = []
     @Published var screenWidth: CGFloat = 1440
+    private var extraSlots = 1
 
     private var timers: [Timer] = []
     private let scriptQueue = DispatchQueue(label: "mydock.music")
@@ -895,7 +943,7 @@ final class DockModel: ObservableObject {
 
     // Affichage
     func shows(_ widget: DockWidget) -> Bool { !hiddenWidgets.contains(widget.rawValue) }
-    var musicVisible: Bool { shows(.music) && player != nil }
+    var musicVisible: Bool { shows(.music) }
     var batteryVisible: Bool { shows(.battery) && battery != nil }
 
     func setWidget(_ widget: DockWidget, visible: Bool) {
@@ -960,6 +1008,7 @@ final class DockModel: ObservableObject {
         for id in ids {
             if isIcon(id) { count += 1 } else { used += fixedWidth(id, compact: compact) + gap }
         }
+        count += CGFloat(max(0, extraSlots - (showsOpenApps ? extraApps.count : 0)))
         // Pas entier, comme les cases du Dock d'Apple
         let step = (min(CGFloat(size), max(20, (screenWidth - used) / max(1, count) - gap)) + gap).rounded(.down)
         return step - gap
@@ -1218,11 +1267,17 @@ final class DockModel: ObservableObject {
             let tiles = DockModel.readTiles(pid)
             DispatchQueue.main.async {
                 guard let self = self else { return }
-                guard let tile = tiles.first(where: { self.bundleID($0.path) == id }),
-                      AXUIElementPerformAction(tile.element, "AXPress" as CFString) == .success else {
+                guard let tile = tiles.first(where: { self.bundleID($0.path) == id }) else {
                     self.unminimize(path)
                     self.openDirectly(path)
                     return
+                }
+                let element = tile.element
+                self.menuQueue.async {
+                    let result = AXUIElementPerformAction(element, "AXPress" as CFString)
+                    // cannotComplete : le Dock a recu le clic mais repond lentement. Ne pas ouvrir une deuxieme fois.
+                    guard result != .success, result != .cannotComplete else { return }
+                    DispatchQueue.main.async { [weak self] in self?.openDirectly(path) }
                 }
             }
         }
@@ -1438,6 +1493,7 @@ final class DockModel: ObservableObject {
             for path in kept where !list.contains(path) { list.append(path) }
             recents = Array(list.prefix(3))
             extraApps = newExtra
+            if showsOpenApps { extraSlots = min(5, max(extraSlots, newExtra.count)) }
         }
     }
 
@@ -1668,9 +1724,11 @@ final class DockModel: ObservableObject {
     func updateMusic() {
         guard shows(.music), let name = runningPlayer() else {
             if player != nil { player = nil }
+            if !track.isEmpty { track = ""; artist = ""; playing = false }
             return
         }
-        let script = "tell application \"\(name)\" to return (player state as text) & linefeed & (name of current track) & linefeed & (artist of current track)"
+        // "is running" : sans ce test, macOS rouvrirait une app qu'on vient de quitter
+        let script = "if application \"\(name)\" is running then tell application \"\(name)\" to return (player state as text) & linefeed & (name of current track) & linefeed & (artist of current track)"
         scriptQueue.async { [weak self] in
             let result = DockModel.runScript(script)
             DispatchQueue.main.async {
@@ -1691,9 +1749,15 @@ final class DockModel: ObservableObject {
     }
 
     func music(_ command: String) {
-        guard let name = player else { return }
+        guard let name = player else {
+            // Rien d'ouvert : le bouton lecture ouvre le lecteur
+            let spotify = "/Applications/Spotify.app"
+            let useMusic = settings.musicPlayer == "Music" || !FileManager.default.fileExists(atPath: spotify)
+            if command == "playpause" { openDirectly(useMusic ? "/System/Applications/Music.app" : spotify) }
+            return
+        }
         scriptQueue.async { [weak self] in
-            _ = DockModel.runScript("tell application \"\(name)\" to \(command)")
+            _ = DockModel.runScript("if application \"\(name)\" is running then tell application \"\(name)\" to \(command)")
             DispatchQueue.main.async { self?.updateMusic() }
         }
     }
@@ -1821,12 +1885,6 @@ struct Wave {
 final class DockMotion: ObservableObject {
     @Published var mouseX: CGFloat? = nil
     var locked = false
-
-    // La souris a pu partir pendant que le menu etait ouvert : on repart du repos
-    func release() {
-        locked = false
-        if mouseX != nil { mouseX = nil }
-    }
 
     @Published var dragged: String? = nil
     @Published var dragX: CGFloat = 0
@@ -2476,8 +2534,8 @@ struct WidgetView: View {
             HStack(spacing: vertical ? 2 : 10) {
                 if model.settings.musicTitle && !model.compact && !vertical {
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(model.track).font(.system(size: 12, weight: .semibold))
-                        Text(model.artist).font(.system(size: 10)).foregroundStyle(.secondary)
+                        Text(model.track.isEmpty ? tr("Musique") : model.track).font(.system(size: 12, weight: .semibold))
+                        Text(model.track.isEmpty ? tr("Rien en lecture") : model.artist).font(.system(size: 10)).foregroundStyle(.secondary)
                     }
                     .lineLimit(1)
                     Spacer(minLength: 0)
@@ -2485,7 +2543,7 @@ struct WidgetView: View {
                 if model.settings.musicSkip {
                     control("backward.fill", tr("Précédent")) { model.music("previous track") }
                 }
-                control(model.playing ? "pause.fill" : "play.fill", "\(model.track) – \(model.artist)") { model.music("playpause") }
+                control(model.playing ? "pause.fill" : "play.fill", model.track.isEmpty ? tr("Musique") : "\(model.track) – \(model.artist)") { model.music("playpause") }
                 if model.settings.musicSkip {
                     control("forward.fill", tr("Suivant")) { model.music("next track") }
                 }
@@ -2526,13 +2584,16 @@ struct WidgetView: View {
                 }
                 .buttonStyle(.plain)
                 .help(tr("Chrono : cliquer pour lancer ou mettre en pause"))
-                if model.chronoPaused {
+                // Toujours la, pour que le widget garde sa largeur
+                Group {
                     Button { model.resetChrono() } label: {
                         Image(systemName: "arrow.counterclockwise").font(.system(size: 11)).contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .help(tr("Remettre à zéro"))
                     .accessibilityLabel(tr("Remettre à zéro"))
+                    .disabled(!model.chronoPaused)
+                    .opacity(model.chronoPaused ? 1 : 0)
                 }
             }
         }
@@ -2999,13 +3060,13 @@ extension DockModel {
             return shows(widget)
         }
         let inside = folderIDs.map { folders[$0]?.apps.joined(separator: ",") ?? "" }
-        // Largeur des widgets affiches : elle decale les apps quand la musique apparait, par exemple
+        // Seuls tes changements dans MyDock comptent ici, jamais une app ou une chanson qui arrive
         let current = layout
         var fixed: CGFloat = 0
         for index in current.ids.indices where !current.magnifies[index] && current.ids[index] != DockModel.extrasSeparator {
             fixed += current.widths[index]
         }
-        return "\(shown)|\(inside)|\(Int(current.size))|\(Int(fixed / 24))|\(Int(screenWidth))|\(alignDock)|\(autoHide)|\(side)|\(minimizeEffect)"
+        return "\(shown)|\(inside)|\(Int(size))|\(Int(fixed / 12))|\(Int(screenWidth))|\(alignDock)|\(autoHide)|\(side)|\(minimizeEffect)|\(showsOpenApps)"
     }
 
     func dockPlan() -> DockPlan? {
@@ -3048,7 +3109,8 @@ extension DockModel {
 
     // Compare la place reelle des cases a la place voulue, et corrige les rapports.
     // Repond vrai s'il faut appliquer un nouveau plan.
-    func measureDock(_ plan: DockPlan, screenMiddle: CGFloat, vertical: Bool, round: Int, done: @escaping (Bool, CGFloat, CGRect) -> Void) {
+    func measureDock(_ plan: DockPlan, screenMiddle: CGFloat, vertical: Bool, round: Int, mayAdjust: Bool,
+                     done: @escaping (Bool, CGFloat, CGRect) -> Void) {
         guard let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first else {
             report("Dock introuvable", round)
             done(false, 0, .zero)
@@ -3076,17 +3138,19 @@ extension DockModel {
                 let raw = frames.prefix(3).map { "\(Int($0.x))/\(Int($0.width))" }
                 self.report(String(format: "case %.1f voulue %.1f, ecart %.1f", width, plan.pitch, offset)
                             + ", bords \(edges), brut \(raw), milieu \(Int(screenMiddle)), cases \(frames.count), plaque \(plate)", round)
+                // Sans correction permise, on se contente de rattraper le reste en decalant MyDock
                 guard width > 5 else { done(false, 0, .zero); return }
+                guard mayAdjust else { done(false, abs(offset) <= plan.pitch * 0.5 ? offset : 0, plate); return }
                 var changed = false
-                if abs(width - plan.pitch) > 0.6, round < 3 {
+                if abs(width - plan.pitch) > 0.6 {
                     DockAligner.tileRatio *= Double(plan.pitch / width)
                     changed = true
                 }
-                if abs(offset) > plan.pitch * 0.3 {
+                if abs(offset) > plan.pitch * 0.5 {
                     DockAligner.rightUnits -= Double(2 * offset / plan.pitch)
                     changed = true
                 }
-                done(changed, abs(offset) <= plan.pitch * 0.35 ? offset : 0, plate)
+                done(changed, abs(offset) <= plan.pitch * 0.5 ? offset : 0, plate)
             }
         }
     }
@@ -3239,7 +3303,38 @@ enum AppleDock {
     }
 
     // cover : le Dock reste affiche, juste derriere MyDock. Les fenetres s'y replient donc a la bonne hauteur.
-    static func hide(_ plan: DockPlan?, cover: Bool, side: DockSide, effect: String) {
+    // Apps que MyDock a mises dans le Dock cache, pour voir ce que son menu y change
+    static var planned: [String]?
+
+    static func currentPaths() -> [String] {
+        CFPreferencesAppSynchronize(domain)
+        return ((read("persistent-apps") as? [[String: Any]]) ?? []).compactMap { path(of: $0) }
+    }
+
+    private static func signature(_ tiles: [[String: Any]]) -> String {
+        // Le nom suffit : le Dock peut reecrire le chemin complet a sa facon
+        tiles.map { path(of: $0).map { ($0 as NSString).lastPathComponent } ?? ($0["tile-type"] as? String ?? "?") }.joined(separator: "|")
+    }
+
+    // Le Dock tourne deja exactement avec ces reglages
+    private static func matches(_ plan: DockPlan?, cover: Bool, side: DockSide, effect: String) -> Bool {
+        CFPreferencesAppSynchronize(domain)
+        guard store.bool(forKey: "dockSaved"), store.bool(forKey: "dockCovered") == cover,
+              (read("orientation") as? String) == side.rawValue,
+              (read("mineffect") as? String) == effect,
+              ((read("autohide") as? NSNumber)?.boolValue ?? false) == !cover else { return false }
+        guard let plan = plan else { return store.array(forKey: "savedTiles") == nil }
+        guard store.array(forKey: "savedTiles") != nil,
+              signature((read("persistent-apps") as? [[String: Any]]) ?? []) == signature(plan.tiles),
+              abs(((read("tilesize") as? NSNumber)?.doubleValue ?? 0) - plan.tileSize) < 0.01 else { return false }
+        return true
+    }
+
+    // Repond vrai si le Dock a redemarre
+    @discardableResult
+    static func hide(_ plan: DockPlan?, cover: Bool, side: DockSide, effect: String) -> Bool {
+        planned = plan?.tiles.compactMap { path(of: $0) }
+        if matches(plan, cover: cover, side: side, effect: effect) { return false }
         setText("orientation", side.rawValue)
         setText("mineffect", effect)
         if let plan = plan { align(plan) } else { unalign() }
@@ -3271,9 +3366,38 @@ enum AppleDock {
         write("autohide", NSNumber(value: !cover))
         write("autohide-delay", cover ? nil : NSNumber(value: 1000.0))
         restart()
+        return true
+    }
+
+    // Quand le Dock redemarre, macOS rouvre les fenetres reduites : on les note avant, on les reduit de nouveau apres
+    static func minimizedWindows() -> [AXUIElement] {
+        guard AXIsProcessTrusted() else { return [] }
+        var result: [AXUIElement] = []
+        for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
+            let element = AXUIElementCreateApplication(app.processIdentifier)
+            AXUIElementSetMessagingTimeout(element, 0.25)
+            var value: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(element, "AXWindows" as CFString, &value) == .success,
+                  let windows = value as? [AXUIElement] else { continue }
+            result += windows.filter { isMinimized($0) }
+        }
+        return result
+    }
+
+    private static func isMinimized(_ window: AXUIElement) -> Bool {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(window, "AXMinimized" as CFString, &value) == .success else { return false }
+        return (value as? Bool) == true
+    }
+
+    static func minimizeAgain(_ windows: [AXUIElement]) {
+        for window in windows where !isMinimized(window) {
+            _ = AXUIElementSetAttributeValue(window, "AXMinimized" as CFString, kCFBooleanTrue)
+        }
     }
 
     static func restore() {
+        planned = nil
         guard store.bool(forKey: "dockSaved") else { return }
         unalign()
         undoText("orientation")
@@ -3317,11 +3441,11 @@ final class HoverTracker: NSResponder {
 
 // Le clic droit sur un widget ouvre directement ses reglages
 final class DockPanel: NSPanel {
-    var onRightClick: (Bool) -> Bool = { _ in false }
+    var onRightClick: (NSEvent) -> Bool = { _ in false }
 
     override func sendEvent(_ event: NSEvent) {
         let controlClick = event.type == .leftMouseDown && event.modifierFlags.contains(.control)
-        if event.type == .rightMouseDown || controlClick, onRightClick(event.modifierFlags.contains(.option)) { return }
+        if event.type == .rightMouseDown || controlClick, onRightClick(event) { return }
         super.sendEvent(event)
     }
 }
@@ -3344,12 +3468,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var pendingKey = ""
     private var alignRounds = 0
     private var currentPlan: DockPlan?
+    private var planLayout = ""
+    private var planExtras: [String] = []
+    private var applyTicket = 0
     private var alignShift: CGFloat = 0
     private let tracker = HoverTracker()
     private var folderPanel: NSPanel?
     private var folderShown: String?
     private var clickMonitor: Any?
     private var awaySince: Date?
+    private var openMenu: NSMenu?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         panel = DockPanel(contentRect: NSRect(x: 0, y: 0, width: 600, height: 90),
@@ -3380,16 +3508,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.onFolder = { [weak self] id in self?.showFolder(id) }
         model.onEditWidget = { [weak self] widget in self?.showEditor(widget) }
         model.onLanguage = { [weak self] in self?.languageChanged() }
-        panel.onRightClick = { [weak self] option in
-            guard let self = self, let id = self.model.itemUnderMouse() else { return false }
+        model.onUnlock = { [weak self] in self?.refreshMouse() }
+        panel.onRightClick = { [weak self] event in
+            // La place vient du clic lui-meme : juste, meme si la souris n'a pas bouge depuis le dernier menu
+            guard let self = self, let position = self.rowPosition(event.locationInWindow),
+                  let id = self.model.item(at: position) else { return false }
             if let widget = self.model.widgetKind(id), !self.model.isIcon(id) {
                 self.showEditor(widget)
                 return true
             }
-            // App ouverte : le menu du Dock d'Apple. Avec Option, celui de MyDock.
-            if !option, self.model.trusted, self.model.isApp(id), self.model.isRunning(id) {
+            // Une app : le menu du Dock d'Apple. Avec Option, celui de MyDock.
+            if !event.modifierFlags.contains(.option), self.model.trusted, self.model.isApp(id) {
                 self.closeFolder()
-                self.model.showNativeMenu(id)
+                self.model.showNativeMenu(id) { [weak self] in self?.showSimpleMenu(id) }
                 return true
             }
             return false
@@ -3398,8 +3529,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hosting.sizingOptions = [.intrinsicContentSize]
         panel.contentView = hosting
         // Pendant qu'un menu de MyDock est ouvert, le dock ne bouge pas non plus
-        NotificationCenter.default.addObserver(self, selector: #selector(menuOpened), name: NSMenu.didBeginTrackingNotification, object: nil)
-        NotificationCenter.default.addObserver(self, selector: #selector(menuClosed), name: NSMenu.didEndTrackingNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(menuOpened(_:)), name: NSMenu.didBeginTrackingNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(menuClosed(_:)), name: NSMenu.didEndTrackingNotification, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(spaceChanged),
                                                           name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
         DistributedNotificationCenter.default().addObserver(self, selector: #selector(themeChanged),
@@ -3425,7 +3556,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        restoreAppleDock()
+        restoreAppleDock(quitting: true)
     }
 
     // Le Dock d'Apple met un instant a se relancer : on se replace ensuite
@@ -3555,8 +3686,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settingsWindow?.makeKeyAndOrderFront(nil)
     }
 
-    @objc private func menuOpened() { model.motion.locked = true }
-    @objc private func menuClosed() { model.motion.release() }
+    // Un sous-menu qui se ferme n'est pas la fin du menu
+    @objc private func menuOpened(_ note: Notification) {
+        guard openMenu == nil else { return }
+        openMenu = note.object as? NSMenu
+        model.motion.locked = true
+    }
+
+    @objc private func menuClosed(_ note: Notification) {
+        guard let menu = note.object as? NSMenu, menu === openMenu else { return }
+        openMenu = nil
+        model.motion.locked = false
+        refreshMouse()
+    }
 
     // Chaque bureau peut avoir son fond d'ecran
     @objc private func spaceChanged() { model.updateWallpaper() }
@@ -3583,38 +3725,90 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    // Place dans la rangee d'un point de la fenetre, ou rien s'il est hors du dock
+    private func rowPosition(_ point: NSPoint) -> CGFloat? {
+        let layout = model.layout
+        let zoom = CGFloat(model.zoom)
+        // On entre par le dock lui-meme ; une fois dedans, les icones agrandies comptent aussi
+        let limit = plateDepth + (model.motion.mouseX != nil ? layout.size * (zoom - 1) : 0)
+        let depth: CGFloat
+        switch layout.side {
+        case .bottom: depth = point.y
+        case .left: depth = point.x
+        case .right: depth = panel.frame.width - point.x
+        }
+        let x = (layout.side.vertical ? panel.frame.height - point.y : point.x) - layout.sideMargin(zoom) - 12
+        let end = (layout.centers.last ?? 0) + (layout.widths.last ?? 0) / 2
+        return depth <= limit && x > -14 && x < end + 14 ? x : nil
+    }
+
     private func mouseMoved(to point: NSPoint?) {
         guard model.motion.dragged == nil, !model.motion.locked else { return }
-        var next: CGFloat?
-        if let point = point {
-            let layout = model.layout
-            let zoom = CGFloat(model.zoom)
-            let active = model.motion.mouseX != nil
-            // On entre par le dock lui-meme ; une fois dedans, les icones agrandies comptent aussi
-            let side = layout.side
-            let limit = plateDepth + (active ? layout.size * (zoom - 1) : 0)
-            let depth: CGFloat
-            switch side {
-            case .bottom: depth = point.y
-            case .left: depth = point.x
-            case .right: depth = panel.frame.width - point.x
-            }
-            let x = (side.vertical ? panel.frame.height - point.y : point.x) - layout.sideMargin(zoom) - 12
-            let end = (layout.centers.last ?? 0) + (layout.widths.last ?? 0) / 2
-            if depth <= limit, x > -14, x < end + 14 { next = x }
-        }
+        let next = point.flatMap { rowPosition($0) }
         if next != model.motion.mouseX { model.motion.mouseX = next }
+    }
+
+    // Apres un menu : reprend la vraie position de la souris
+    private func refreshMouse() {
+        let point = NSEvent.mouseLocation
+        let inside = panel.isVisible && NSPointInRect(point, panel.frame)
+        mouseMoved(to: inside ? panel.convertPoint(fromScreen: point) : nil)
+    }
+
+    // Menu de secours, quand l'app n'a pas de case dans le Dock d'Apple
+    private func showSimpleMenu(_ id: String) {
+        let menu = NSMenu()
+        func item(_ title: String, _ action: Selector) {
+            let entry = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            entry.target = self
+            entry.representedObject = id
+            menu.addItem(entry)
+        }
+        if model.items.contains(id) {
+            item(tr("Retirer du dock"), #selector(menuRemove(_:)))
+        } else {
+            item(tr("Garder dans le dock"), #selector(menuKeep(_:)))
+        }
+        item(tr("Afficher dans le Finder"), #selector(menuReveal(_:)))
+        if model.isRunning(id) { item(tr("Quitter l'app"), #selector(menuQuit(_:))) }
+        menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+    }
+
+    @objc private func menuRemove(_ item: NSMenuItem) { if let id = item.representedObject as? String { model.remove(id) } }
+    @objc private func menuKeep(_ item: NSMenuItem) { if let id = item.representedObject as? String { model.addApp(URL(fileURLWithPath: id)) } }
+    @objc private func menuQuit(_ item: NSMenuItem) { if let id = item.representedObject as? String { model.quitApp(id) } }
+    @objc private func menuReveal(_ item: NSMenuItem) {
+        if let id = item.representedObject as? String { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: id)]) }
     }
 
     @objc private func startReplacing() {
         if AppleDock.wanted { hideAppleDock() }
     }
 
-    private func restoreAppleDock() {
+    private func restoreAppleDock(quitting: Bool = false) {
+        let windows = AppleDock.covered || AppleDock.wanted ? AppleDock.minimizedWindows() : []
         AppleDock.restore()
+        if !windows.isEmpty {
+            if quitting {
+                // L'app se ferme juste apres : on attend le Dock ici
+                Thread.sleep(forTimeInterval: 1.8)
+                AppleDock.minimizeAgain(windows)
+            } else {
+                keepMinimized(windows)
+            }
+        }
         model.covered = false
         model.coverMin = 0
         alignShift = 0
+    }
+
+    private let windowQueue = DispatchQueue(label: "mydock.windows")
+
+    // Deux passages : certaines apps ressortent leur fenetre un peu plus tard
+    private func keepMinimized(_ windows: [AXUIElement]) {
+        for delay in [1.5, 3.0] {
+            windowQueue.asyncAfter(deadline: .now() + delay) { AppleDock.minimizeAgain(windows) }
+        }
     }
 
     private func hideAppleDock() {
@@ -3626,54 +3820,86 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func applyPlan() {
-        currentPlan = model.dockPlan()
-        let cover = currentPlan != nil && !model.autoHide
-        model.covered = cover
-        if !cover { model.coverMin = 0 }
-        AppleDock.hide(currentPlan, cover: cover, side: model.side, effect: model.minimizeEffect)
-        layoutSoon()
-        NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(checkAlignment), object: nil)
-        if currentPlan != nil { perform(#selector(checkAlignment), with: nil, afterDelay: 4) }
+        applyTicket += 1
+        let ticket = applyTicket
+        windowQueue.async { [weak self] in
+            let windows = AppleDock.minimizedWindows()
+            DispatchQueue.main.async {
+                guard let self = self, self.applyTicket == ticket, AppleDock.wanted, self.panel.isVisible else { return }
+                self.currentPlan = self.model.dockPlan()
+                self.planLayout = self.model.layoutKey
+                let cover = self.currentPlan != nil && !self.model.autoHide
+                self.model.covered = cover
+                if !cover { self.model.coverMin = 0 }
+                let restarted = AppleDock.hide(self.currentPlan, cover: cover, side: self.model.side, effect: self.model.minimizeEffect)
+                if restarted && !windows.isEmpty { self.keepMinimized(windows) }
+                self.layoutPanel()
+                if restarted { self.layoutSoon() }
+                self.planExtras = self.model.extraApps
+                if self.currentPlan != nil { self.measureLater(restarted ? 4 : 1) }
+            }
+        }
     }
 
-    // Mesure le resultat et corrige, trois fois au plus
+    private func measureLater(_ delay: TimeInterval) {
+        NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(checkAlignment), object: nil)
+        perform(#selector(checkAlignment), with: nil, afterDelay: delay)
+    }
+
+    // Mesure le resultat. Une seule correction avec redemarrage par changement, le reste se rattrape en decalant MyDock.
     @objc private func checkAlignment() {
-        guard AppleDock.wanted, let plan = currentPlan, let screen = NSScreen.screens.first else { return }
+        guard AppleDock.wanted, panel.isVisible, let screen = NSScreen.screens.first else { return }
+        // Une app ouverte ou fermee depuis : les places voulues ont bouge, on les recalcule sans rien appliquer
+        let moved = model.layoutKey != planLayout
+        guard let plan = moved ? model.dockPlan() : currentPlan else { return }
         alignRounds += 1
         let round = alignRounds
         let vertical = model.side.vertical
         // Les mesures verticales se comptent depuis le haut de l'ecran
         let middle = vertical ? screen.frame.maxY - screen.visibleFrame.midY : screen.visibleFrame.midX
-        model.measureDock(plan, screenMiddle: middle, vertical: vertical, round: round) { [weak self] again, rest, plate in
+        model.measureDock(plan, screenMiddle: middle, vertical: vertical, round: round,
+                          mayAdjust: !moved && round == 1) { [weak self] again, rest, plate in
             DispatchQueue.main.async {
                 guard let self = self else { return }
-                if again && round < 4 {
+                if again {
                     self.applyPlan()
-                } else {
-                    // Le petit reste (moins d'une demi-case) est rattrape en decalant MyDock
-                    self.alignShift = rest
-                    if self.model.covered, plate.height > 0 {
-                        // MyDock est au moins aussi epais que le Dock d'Apple
-                        let reach: CGFloat
-                        switch self.model.side {
-                        case .bottom: reach = screen.frame.maxY - plate.minY
-                        case .left: reach = plate.maxX - screen.frame.minX
-                        case .right: reach = screen.frame.maxX - plate.minX
-                        }
-                        // 8 points separent MyDock du bord de l'ecran
-                        self.model.coverMin = reach < 200 ? max(0, reach - 7) : 0
-                    }
-                    self.layoutPanel()
+                    return
                 }
+                self.alignShift = rest
+                if self.model.covered, plate.height > 0 {
+                    // MyDock est au moins aussi epais que le Dock d'Apple
+                    let reach: CGFloat
+                    switch self.model.side {
+                    case .bottom: reach = screen.frame.maxY - plate.minY
+                    case .left: reach = plate.maxX - screen.frame.minX
+                    case .right: reach = screen.frame.maxX - plate.minX
+                    }
+                    if reach < 20 {
+                        // Le Dock n'a pas fini d'apparaitre
+                        if round < 6 { self.measureLater(2) }
+                    } else if reach < 200 {
+                        // 8 points separent MyDock du bord de l'ecran
+                        self.model.coverMin = max(0, reach - 7)
+                    }
+                }
+                self.layoutPanel()
             }
         }
     }
 
     // Apres un changement dans MyDock, attend qu'il soit termine avant de realigner
     @objc private func followChanges() {
-        guard AppleDock.wanted, !alignedKey.isEmpty, panel.isVisible, model.motion.dragged == nil, folderPanel == nil else { return }
+        guard AppleDock.wanted, !alignedKey.isEmpty, panel.isVisible, model.motion.dragged == nil, !model.motion.locked,
+              folderPanel == nil, NSEvent.pressedMouseButtons == 0 else { return }
         let key = model.alignKey
-        if key != alignedKey && key == pendingKey { hideAppleDock() }
+        if key != alignedKey && key == pendingKey {
+            hideAppleDock()
+        } else if model.extraApps != planExtras {
+            // Le Dock d'Apple suit tout seul les apps ouvertes : une mesure suffit, sans redemarrage
+            planExtras = model.extraApps
+            alignRounds = max(alignRounds, 1)
+            measureLater(1)
+        }
         pendingKey = key
     }
 
