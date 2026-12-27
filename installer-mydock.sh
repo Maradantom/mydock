@@ -3,8 +3,8 @@
 # Installe uniquement dans ~/Applications/MyDock.app
 # Desinstaller : quitter MyDock (le Dock d'Apple revient) puis mettre ce fichier .app a la corbeille.
 set -euo pipefail
-BUILD=19
-VERSION=1.5
+BUILD=20
+VERSION=1.6
 
 if [ "$(uname)" != "Darwin" ]; then
   echo "Ce script fonctionne uniquement sur un Mac."; exit 1
@@ -152,7 +152,9 @@ private let english: [String: String] = [
     "Afficher les apps récentes": "Show recent apps",
     "Autres réglages de macOS…": "Other macOS settings…",
     "Revenir aux couleurs d'origine": "Back to original colors",
-    "Taille du dock": "Dock size",
+    "Taille": "Size",
+    "Petit": "Small",
+    "Grand": "Large",
     "Langue": "Language",
     "Automatique": "Automatic",
     "Modifier le widget…": "Edit widget…"
@@ -850,7 +852,7 @@ final class DockModel: ObservableObject {
     private var iconDay = 0
     // Le Dock d'Apple est affiche derriere MyDock, qui le recouvre
     @Published var covered = false
-    @Published var coverMin: CGFloat = 0   // epaisseur minimale pour le recouvrir
+    @Published var coverMargin: CGFloat? = nil   // mesuree sur le Dock d'Apple
     @Published var waitingAccess = false
     @Published var launching: String? = nil
     @Published var hiddenWidgets: Set<String> = ["downloads", "screenshot"]
@@ -880,6 +882,12 @@ final class DockModel: ObservableObject {
             for (key, value) in old { store.set(value, forKey: key) }
         }
         if let value = store.object(forKey: "size") as? Double { size = value }
+        // Une fois : reprend la taille reglee dans le Dock d'Apple
+        if !store.bool(forKey: "appleSize") {
+            let apple = store.double(forKey: "savedTileSize")
+            size = apple > 0 ? min(128, max(16, apple)) : 128
+            store.set(true, forKey: "appleSize")
+        }
         if let value = store.object(forKey: "zoom") as? Double { zoom = value }
         if let value = store.stringArray(forKey: "hiddenWidgets") { hiddenWidgets = Set(value) }
         autoHide = store.bool(forKey: "autoHide")
@@ -982,21 +990,24 @@ final class DockModel: ObservableObject {
         return ids
     }
 
-    // Tout le dock est dessine a l'echelle 1 (icones de 44 points, espaces de 10) puis agrandi d'un bloc.
-    static let baseIcon: CGFloat = 44
-    static let baseGap: CGFloat = 10
+    // Tout le dock est dessine a l'echelle 1 (une case de 54 points) puis agrandi d'un bloc.
+    // Proportions relevees sur le Dock d'Apple : les icones occupent presque toute leur case.
+    static let baseIcon: CGFloat = 51.5
+    static let baseGap: CGFloat = 2.5
+    // Espace autour du fond d'un widget (les icones d'apps ont deja le leur dans leur image)
+    static let widgetInset: CGFloat = 4
 
     // Longueur a l'echelle 1, avec une place gardee pour les autres apps ouvertes
     private func baseLength(compact: Bool) -> CGFloat {
         let reserved = max(0, extraSlots - (showsOpenApps ? extraApps.count : 0))
-        var total: CGFloat = 24 + CGFloat(reserved) * (DockModel.baseIcon + DockModel.baseGap)
+        var total: CGFloat = 20 + CGFloat(reserved) * (DockModel.baseIcon + DockModel.baseGap)
         for id in display { total += (isIcon(id) ? DockModel.baseIcon : baseWidth(id, compact: compact)) + DockModel.baseGap }
         return total
     }
 
     private func baseWidth(_ id: String, compact: Bool) -> CGFloat {
-        guard let widget = widgetKind(id) else { return 9 }
-        return side.vertical ? tileLength(widget) : tileWidth(widget, compact: compact)
+        guard let widget = widgetKind(id) else { return 13 }
+        return (side.vertical ? tileLength(widget) : tileWidth(widget, compact: compact)) + 2 * DockModel.widgetInset
     }
 
     // Echelle choisie, limitee par la place a l'ecran. Le titre de la musique ne disparait qu'en dernier recours.
@@ -1017,7 +1028,14 @@ final class DockModel: ObservableObject {
 
     // Au-dela, le dock ne tiendrait plus sur l'ecran
     var maxSize: Double {
-        Double((screenWidth - 70) / baseLength(compact: false) * DockModel.baseIcon).rounded(.up)
+        let room = Double((screenWidth - 70) / baseLength(compact: false) * DockModel.baseIcon)
+        return max(20, min(128, room))
+    }
+
+    // Comme chez Apple : tout a droite, le dock remplit l'ecran et le reste quand on retire des apps
+    func resize(to value: Double) {
+        let next = value >= maxSize - 0.3 ? 128 : max(16, value)
+        if next != size { size = next }
     }
 
     var layout: DockLayout {
@@ -1048,16 +1066,18 @@ final class DockModel: ObservableObject {
     }
 
     // Change des que la largeur ou la hauteur du dock doit changer
-    // Marge a l'echelle, ou davantage s'il le faut pour recouvrir le Dock d'Apple
+    // Epaisseur du Dock d'Apple pour la meme taille de case, a recouvrir : la case plus une marge presque fixe
     var crossPad: CGFloat {
         let current = layout
-        return max(14.5 * current.unit, (coverMin - current.cross) / 2)
+        let pitch = current.size + current.gap
+        let margin = coverMargin ?? (pitch >= 50 ? 19 : 15)
+        return max(pitch + margin - current.cross, 12 * current.unit) / 2
     }
 
     var layoutKey: String {
         let current = layout
         let end = (current.centers.last ?? 0) + (current.widths.last ?? 0) / 2
-        return "\(end)|\(current.size)|\(zoom)|\(coverMin)|\(side)"
+        return "\(end)|\(current.size)|\(zoom)|\(coverMargin ?? 0)|\(side)"
     }
 
     func icon(_ path: String) -> NSImage {
@@ -1897,6 +1917,8 @@ struct Wave {
 final class DockMotion: ObservableObject {
     @Published var mouseX: CGFloat? = nil
     @Published var locked = false
+    // Taille au debut, quand on tire un separateur pour redimensionner
+    var resizeStart: (size: Double, mouse: NSPoint)?
 
     @Published var dragged: String? = nil
     @Published var dragX: CGFloat = 0
@@ -2207,7 +2229,7 @@ struct DockRow: View {
         .contentShape(Rectangle())
         .coordinateSpace(name: "row")
         .padding(side.inner, -headroom)
-        .padding(side.along, 12 * current.unit)
+        .padding(side.along, 10 * current.unit)
         .padding(side.across, pad)
         .background { plate(wave) }
         .animation(.interactiveSpring(response: 0.12, dampingFraction: 0.9), value: motion.mouseX)
@@ -2278,9 +2300,36 @@ struct DockRow: View {
             .zIndex(moving ? 2 : (hovered ? 1 : 0))
             .highPriorityGesture(
                 DragGesture(minimumDistance: 4, coordinateSpace: .named("row"))
-                    .onChanged { value in drag(id, value.location) }
-                    .onEnded { _ in model.endDrag() }
+                    .onChanged { value in
+                        if resize(id, value.translation) { return }
+                        drag(id, value.location)
+                    }
+                    .onEnded { _ in
+                        if motion.resizeStart != nil { motion.resizeStart = nil } else { model.endDrag() }
+                    }
             )
+    }
+
+    // Comme le Dock d'Apple : tirer un separateur vers le centre de l'ecran agrandit le dock
+    private func resize(_ id: String, _ move: CGSize) -> Bool {
+        let mouse = NSEvent.mouseLocation
+        if motion.resizeStart == nil {
+            guard motion.dragged == nil, model.isSeparator(id) else { return false }
+            let across = layout.side.vertical ? abs(move.width) : abs(move.height)
+            let along = layout.side.vertical ? abs(move.height) : abs(move.width)
+            guard id == DockModel.extrasSeparator || across > along else { return false }
+            motion.mouseX = nil
+            motion.resizeStart = (size: Double(layout.size), mouse: mouse)
+        }
+        guard let start = motion.resizeStart else { return false }
+        let pull: CGFloat
+        switch layout.side {
+        case .bottom: pull = mouse.y - start.mouse.y
+        case .left: pull = mouse.x - start.mouse.x
+        case .right: pull = start.mouse.x - mouse.x
+        }
+        model.resize(to: start.size + Double(pull))
+        return true
     }
 
     private func drag(_ id: String, _ point: CGPoint) {
@@ -2320,8 +2369,11 @@ struct CellView: View {
         } else if model.isIcon(id) {
             icon
         } else if let widget = model.widgetKind(id) {
-            WidgetView(model: model, widget: widget, width: side.vertical ? cross : width,
-                       height: side.vertical ? width : size, vertical: side.vertical, unit: unit)
+            WidgetView(model: model, widget: widget,
+                       width: side.vertical ? cross : width - 2 * DockModel.widgetInset * unit,
+                       height: side.vertical ? width - 2 * DockModel.widgetInset * unit : size * 0.83,
+                       vertical: side.vertical, unit: unit)
+                .frame(width: side.vertical ? cross : width, height: side.vertical ? width : size)
                 .contextMenu {
                     Button(tr("Modifier le widget…")) { model.onEditWidget(widget) }
                     Button(tr("Masquer")) { model.setWidget(widget, visible: false) }
@@ -2350,7 +2402,7 @@ struct CellView: View {
             .overlay(alignment: side.alignment) {
                 Circle().fill(Color.primary.opacity(running && model.dots ? 0.7 : 0))
                     .frame(width: 4, height: 4)
-                    .offset(side.shift(inward: -7))
+                    .offset(side.shift(inward: -5))
             }
             .overlay(alignment: side == .bottom ? .top : side.alignment) {
                 if hovered { bubble(label) }
@@ -2846,9 +2898,14 @@ struct SettingsView: View {
                     Text(tr("Droite")).tag(DockSide.right)
                 }
                 .pickerStyle(.segmented)
-                // Le curseur s'arrete a la plus grande taille qui tient sur l'ecran
-                Slider(value: Binding(get: { min(model.size, model.maxSize) }, set: { model.size = $0 }),
-                       in: 20...max(21, model.maxSize), label: { Text(tr("Taille du dock")) })
+                Slider(value: Binding(get: { min(model.size, model.maxSize) }, set: { model.resize(to: $0) }),
+                       in: 16...max(17, model.maxSize)) {
+                    Text(tr("Taille"))
+                } minimumValueLabel: {
+                    Text(tr("Petit")).font(.caption)
+                } maximumValueLabel: {
+                    Text(tr("Grand")).font(.caption)
+                }
                 Slider(value: $model.zoom, in: 1...2.2, label: { Text(tr("Agrandissement au survol")) })
                 Picker(tr("Langue"), selection: $model.language) {
                     Text(tr("Automatique")).tag("auto")
@@ -3080,9 +3137,11 @@ extension DockModel {
         let current = layout
         var fixed: CGFloat = 0
         for index in current.ids.indices where !current.magnifies[index] && current.ids[index] != DockModel.extrasSeparator {
-            fixed += current.widths[index]
+            fixed += current.widths[index] / current.unit
         }
-        return "\(shown)|\(inside)|\(Int(current.size + current.gap))|\(Int(fixed / 12))|\(Int(screenWidth))|\(alignDock)|\(autoHide)|\(side)|\(minimizeEffect)|\(showsOpenApps)"
+        // La taille se change en direct ; elle ne compte que si ce n'est pas possible sur ce Mac
+        let pitch = AppleDock.canResizeLive ? 0 : Int(current.size + current.gap)
+        return "\(shown)|\(inside)|\(pitch)|\(Int(fixed / 12))|\(Int(screenWidth))|\(alignDock)|\(autoHide)|\(side)|\(minimizeEffect)|\(showsOpenApps)"
     }
 
     func dockPlan() -> DockPlan? {
@@ -3126,10 +3185,10 @@ extension DockModel {
     // Compare la place reelle des cases a la place voulue, et corrige les rapports.
     // Repond vrai s'il faut appliquer un nouveau plan.
     func measureDock(_ plan: DockPlan, screenMiddle: CGFloat, vertical: Bool, round: Int, mayAdjust: Bool,
-                     done: @escaping (Bool, CGFloat, CGRect) -> Void) {
+                     done: @escaping (_ size: Bool, _ offset: Bool, _ rest: CGFloat, _ plate: CGRect) -> Void) {
         guard let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first else {
             report("Dock introuvable", round)
-            done(false, 0, .zero)
+            done(false, false, 0, .zero)
             return
         }
         let pid = dock.processIdentifier
@@ -3145,7 +3204,7 @@ extension DockModel {
                 }
                 guard pairs.count > 1 else {
                     self.report("cases lues : \(frames.count), reconnues : \(pairs.count)", round)
-                    done(false, 0, .zero)
+                    done(false, false, 0, .zero)
                     return
                 }
                 let width = pairs.map { $0.width }.sorted()[pairs.count / 2]
@@ -3154,19 +3213,19 @@ extension DockModel {
                 let raw = frames.prefix(3).map { "\(Int($0.x))/\(Int($0.width))" }
                 self.report(String(format: "case %.1f voulue %.1f, ecart %.1f", width, plan.pitch, offset)
                             + ", bords \(edges), brut \(raw), milieu \(Int(screenMiddle)), cases \(frames.count), plaque \(plate)", round)
-                // Sans correction permise, on se contente de rattraper le reste en decalant MyDock
-                guard width > 5 else { done(false, 0, .zero); return }
-                guard mayAdjust else { done(false, abs(offset) <= plan.pitch * 0.5 ? offset : 0, plate); return }
-                var changed = false
-                if abs(width - plan.pitch) > 0.6 {
-                    DockAligner.tileRatio *= Double(plan.pitch / width)
-                    changed = true
+                guard width > 5 else { done(false, false, 0, .zero); return }
+                // Taille tres loin de celle demandee : le changement en direct ne marche pas ici
+                if AppleDock.canResizeLive, round > 1, width / plan.pitch < 0.7 || width / plan.pitch > 1.4 {
+                    AppleDock.giveUpLiveResize()
+                    done(false, true, 0, plate)
+                    return
                 }
-                if abs(offset) > plan.pitch * 0.5 {
-                    DockAligner.rightUnits -= Double(2 * offset / plan.pitch)
-                    changed = true
-                }
-                done(changed, abs(offset) <= plan.pitch * 0.5 ? offset : 0, plate)
+                let resize = abs(width - plan.pitch) > 0.6 && round < (AppleDock.canResizeLive ? 5 : 2)
+                if resize { DockAligner.tileRatio *= Double(plan.pitch / width) }
+                // Un decalage de plus d'une demi-case demande de deplacer les espaces, donc un redemarrage
+                let move = !resize && mayAdjust && abs(offset) > plan.pitch * 0.5
+                if move { DockAligner.rightUnits -= Double(2 * offset / plan.pitch) }
+                done(resize, move, abs(offset) <= plan.pitch * 0.5 ? offset : 0, plate)
             }
         }
     }
@@ -3319,6 +3378,23 @@ enum AppleDock {
     }
 
     // cover : le Dock reste affiche, juste derriere MyDock. Les fenetres s'y replient donc a la bonne hauteur.
+    // Fonction du systeme qu'utilisent les Reglages de macOS : change la taille sans redemarrer le Dock
+    private typealias TileSetter = @convention(c) (Float) -> Void
+    private static let setTile: TileSetter? = {
+        let path = "/System/Library/Frameworks/ApplicationServices.framework/Frameworks/HIServices.framework/HIServices"
+        guard let library = dlopen(path, RTLD_NOW), let symbol = dlsym(library, "CoreDockSetTileSize") else { return nil }
+        return unsafeBitCast(symbol, to: TileSetter.self)
+    }()
+
+    static var canResizeLive: Bool { setTile != nil && !store.bool(forKey: "noLiveResize") }
+    static func giveUpLiveResize() { store.set(true, forKey: "noLiveResize") }
+
+    // De 0 a 1, pour des cases de 16 a 128 points
+    static func resizeLive(_ points: Double) {
+        guard canResizeLive else { return }
+        setTile?(Float(min(1, max(0, (points - 16) / 112))))
+    }
+
     // Apps que MyDock a mises dans le Dock cache, pour voir ce que son menu y change
     static var planned: [String]?
 
@@ -3341,8 +3417,12 @@ enum AppleDock {
               ((read("autohide") as? NSNumber)?.boolValue ?? false) == !cover else { return false }
         guard let plan = plan else { return store.array(forKey: "savedTiles") == nil }
         guard store.array(forKey: "savedTiles") != nil,
-              signature((read("persistent-apps") as? [[String: Any]]) ?? []) == signature(plan.tiles),
-              abs(((read("tilesize") as? NSNumber)?.doubleValue ?? 0) - plan.tileSize) < 0.01 else { return false }
+              signature((read("persistent-apps") as? [[String: Any]]) ?? []) == signature(plan.tiles) else { return false }
+        let gap = abs(((read("tilesize") as? NSNumber)?.doubleValue ?? 0) - plan.tileSize)
+        if gap > 0.01 {
+            guard canResizeLive else { return false }
+            resizeLive(plan.tileSize)
+        }
         return true
     }
 
@@ -3487,6 +3567,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var planLayout = ""
     private var planExtras: [String] = []
     private var applyTicket = 0
+    private var hasMoved = false
+    private var lastPitch: CGFloat = 0
     private var alignShift: CGFloat = 0
     private let tracker = HoverTracker()
     private var folderPanel: NSPanel?
@@ -3588,6 +3670,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let screen = NSScreen.screens.first, panel.isVisible else { return }
         // Filet de securite : un glisser interrompu par le systeme se termine quand meme
         if model.motion.dragged != nil, NSEvent.pressedMouseButtons == 0 { model.endDrag() }
+        if model.motion.resizeStart != nil, NSEvent.pressedMouseButtons == 0 { model.motion.resizeStart = nil }
         let mouse = NSEvent.mouseLocation
         if !model.autoHide {
             if tucked { setTucked(false) }
@@ -3754,13 +3837,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .left: depth = point.x
         case .right: depth = panel.frame.width - point.x
         }
-        let x = (layout.side.vertical ? panel.frame.height - point.y : point.x) - layout.sideMargin(zoom) - 12 * layout.unit
+        let x = (layout.side.vertical ? panel.frame.height - point.y : point.x) - layout.sideMargin(zoom) - 10 * layout.unit
         let end = (layout.centers.last ?? 0) + (layout.widths.last ?? 0) / 2
         return depth <= limit && x > -14 && x < end + 14 ? x : nil
     }
 
     private func mouseMoved(to point: NSPoint?) {
-        guard model.motion.dragged == nil, !model.motion.locked else { return }
+        guard model.motion.dragged == nil, model.motion.resizeStart == nil, !model.motion.locked else { return }
         let next = point.flatMap { rowPosition($0) }
         if next != model.motion.mouseX { model.motion.mouseX = next }
     }
@@ -3815,7 +3898,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         model.covered = false
-        model.coverMin = 0
+        model.coverMargin = nil
         alignShift = 0
     }
 
@@ -3833,6 +3916,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alignedKey = model.alignKey
         pendingKey = alignedKey
         alignRounds = 0
+        hasMoved = false
         applyPlan()
     }
 
@@ -3847,7 +3931,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.planLayout = self.model.layoutKey
                 let cover = self.currentPlan != nil && !self.model.autoHide
                 self.model.covered = cover
-                if !cover { self.model.coverMin = 0 }
+                if !cover { self.model.coverMargin = nil }
                 let restarted = AppleDock.hide(self.currentPlan, cover: cover, side: self.model.side, effect: self.model.minimizeEffect)
                 if restarted && !windows.isEmpty { self.keepMinimized(windows) }
                 self.layoutPanel()
@@ -3875,10 +3959,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Les mesures verticales se comptent depuis le haut de l'ecran
         let middle = vertical ? screen.frame.maxY - screen.visibleFrame.midY : screen.visibleFrame.midX
         model.measureDock(plan, screenMiddle: middle, vertical: vertical, round: round,
-                          mayAdjust: !moved && round == 1) { [weak self] again, rest, plate in
+                          mayAdjust: !moved && !hasMoved) { [weak self] resize, move, rest, plate in
             DispatchQueue.main.async {
                 guard let self = self else { return }
-                if again {
+                if resize && AppleDock.canResizeLive {
+                    AppleDock.resizeLive(Double(plan.pitch) * DockAligner.tileRatio)
+                    self.measureLater(0.8)
+                    return
+                }
+                if resize || move {
+                    self.hasMoved = true
                     self.applyPlan()
                     return
                 }
@@ -3896,7 +3986,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         if round < 6 { self.measureLater(2) }
                     } else if reach < 200 {
                         // 8 points separent MyDock du bord de l'ecran
-                        self.model.coverMin = max(0, reach - 7)
+                        let pitch = self.model.layout.size + self.model.layout.gap
+                        self.model.coverMargin = min(30, max(10, (reach - 7 - pitch).rounded()))
                     }
                 }
                 self.layoutPanel()
@@ -3914,7 +4005,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else if model.extraApps != planExtras {
             // Le Dock d'Apple suit tout seul les apps ouvertes : une mesure suffit, sans redemarrage
             planExtras = model.extraApps
-            alignRounds = max(alignRounds, 1)
+            alignRounds = 1
             measureLater(1)
         }
         pendingKey = key
@@ -3949,6 +4040,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .right: origin = NSPoint(x: base.maxX - size.width - 4, y: area.midY - size.height / 2 - shift)
         }
         panel.setFrame(NSRect(origin: origin, size: size), display: true)
+        // Le Dock d'Apple, derriere, change de taille en meme temps
+        let pitch = model.layout.size + model.layout.gap
+        if AppleDock.covered, AppleDock.canResizeLive, lastPitch != 0, abs(pitch - lastPitch) > 0.1 {
+            AppleDock.resizeLive(Double(pitch) * DockAligner.tileRatio)
+            alignRounds = 1
+            measureLater(0.8)
+        }
+        lastPitch = pitch
         // Debut de la rangee, compte depuis la gauche ou le haut de l'ecran
         let start = side.vertical ? screen.frame.maxY - panel.frame.maxY : panel.frame.minX - screen.frame.minX
         if model.panelX != start { model.panelX = start }
