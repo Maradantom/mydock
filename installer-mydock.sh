@@ -3,8 +3,8 @@
 # Installe uniquement dans ~/Applications/MyDock.app
 # Desinstaller : quitter MyDock (le Dock d'Apple revient) puis mettre ce fichier .app a la corbeille.
 set -euo pipefail
-BUILD=15
-VERSION=1.1
+BUILD=16
+VERSION=1.2
 
 if [ "$(uname)" != "Darwin" ]; then
   echo "Ce script fonctionne uniquement sur un Mac."; exit 1
@@ -31,6 +31,8 @@ import SwiftUI
 import IOKit.ps
 import ServiceManagement
 import UniformTypeIdentifiers
+import CoreImage
+import ImageIO
 
 // MARK: - Langue
 var appLanguage = "fr"
@@ -127,6 +129,17 @@ private let english: [String: String] = [
     "Lieu": "Location",
     "Chercher une ville": "Search for a city",
     "Replier les fenêtres vers leur icône": "Minimize windows to their icon",
+    "Nuances de gris": "Grayscale",
+    "Noir et blanc": "Black and white",
+    "Transparent": "Clear",
+    "Teinté": "Tinted",
+    "Couleur": "Color",
+    "Couleurs": "Colors",
+    "Dock": "Dock",
+    "Choisir une couleur": "Pick a color",
+    "Transparence": "Transparency",
+    "Style des apps": "App style",
+    "Couleur des apps": "App color",
     "Langue": "Language",
     "Automatique": "Automatic",
     "Modifier le widget…": "Edit widget…"
@@ -419,6 +432,234 @@ enum DockWidget: String, CaseIterable, Identifiable {
 
 }
 
+// MARK: - Couleurs du dock et style des icones
+extension NSColor {
+    convenience init?(hex: String) {
+        guard hex.count == 7, hex.hasPrefix("#"), let value = Int(hex.dropFirst(), radix: 16) else { return nil }
+        self.init(srgbRed: CGFloat(value >> 16 & 255) / 255, green: CGFloat(value >> 8 & 255) / 255,
+                  blue: CGFloat(value & 255) / 255, alpha: 1)
+    }
+
+    var hex: String {
+        guard let color = usingColorSpace(.sRGB) else { return "#808080" }
+        let parts = [color.redComponent, color.greenComponent, color.blueComponent]
+        return "#" + parts.map { String(format: "%02X", Int((min(1, max(0, $0)) * 255).rounded())) }.joined()
+    }
+
+    var luminance: Double {
+        guard let color = usingColorSpace(.sRGB) else { return 0.5 }
+        return 0.2126 * Double(color.redComponent) + 0.7152 * Double(color.greenComponent) + 0.0722 * Double(color.blueComponent)
+    }
+}
+
+enum IconStyler {
+    static let styles = ["color", "gray", "mono", "clear", "tint"]
+
+    static func title(_ style: String) -> String {
+        switch style {
+        case "gray": return tr("Nuances de gris")
+        case "mono": return tr("Noir et blanc")
+        case "clear": return tr("Transparent")
+        case "tint": return tr("Teinté")
+        default: return tr("Couleur")
+        }
+    }
+
+    // Separe le motif de l'icone de son fond, puis recolore les deux
+    static func apply(_ style: String, to rep: NSBitmapImageRep, dark: Bool, tint: NSColor) {
+        guard style != "color", let data = rep.bitmapData, rep.samplesPerPixel == 4 else { return }
+        let width = rep.pixelsWide, height = rep.pixelsHigh, row = rep.bytesPerRow
+        let count = width * height
+        var red = [Float](repeating: 0, count: count)
+        var green = red, blue = red, alpha = red
+        for y in 0..<height {
+            for x in 0..<width {
+                let p = data + y * row + x * 4
+                let a = Float(p[3]) / 255
+                let i = y * width + x
+                alpha[i] = a
+                if a > 0 {
+                    red[i] = min(1, Float(p[0]) / 255 / a)
+                    green[i] = min(1, Float(p[1]) / 255 / a)
+                    blue[i] = min(1, Float(p[2]) / 255 / a)
+                }
+            }
+        }
+        // Couleur du fond : mediane de quelques points du bord
+        let spots: [(Float, Float)] = [(0.5, 0.06), (0.06, 0.5), (0.94, 0.5), (0.5, 0.94), (0.14, 0.14), (0.14, 0.86),
+                                       (0.86, 0.86), (0.86, 0.14), (0.25, 0.06), (0.06, 0.3), (0.06, 0.7), (0.94, 0.7)]
+        var samples: [Int] = []
+        for (fx, fy) in spots {
+            let x = Int((0.098 + fx * 0.804) * Float(width)), y = Int((0.098 + fy * 0.804) * Float(height))
+            let i = min(height - 1, y) * width + min(width - 1, x)
+            if alpha[i] > 0.8 { samples.append(i) }
+        }
+        let plain = samples.count >= 6
+        func median(_ values: [Float]) -> Float { values.sorted()[values.count / 2] }
+        var shape = [Float](repeating: 0, count: count)
+        if plain && style != "gray" {
+            let r = median(samples.map { red[$0] }), g = median(samples.map { green[$0] }), b = median(samples.map { blue[$0] })
+            var histogram = [Int](repeating: 0, count: 256)
+            var opaque = 0
+            for i in 0..<count {
+                let d = max(abs(red[i] - r), max(abs(green[i] - g), abs(blue[i] - b)))
+                shape[i] = d
+                if alpha[i] > 0.9 { histogram[Int(d * 255)] += 1; opaque += 1 }
+            }
+            var seen = 0, bin = 255
+            while bin > 0 && seen < opaque * 3 / 100 { seen += histogram[bin]; bin -= 1 }
+            let top = max(0.25, Float(bin) / 255)
+            let rim = width / 36
+            for y in 0..<height {
+                for x in 0..<width {
+                    let i = y * width + x
+                    guard alpha[i] > 0 else { continue }
+                    // Le liseret clair du bord n'appartient pas au motif
+                    let edge = x < rim || y < rim || x >= width - rim || y >= height - rim
+                        || alpha[i - rim] < 0.8 || alpha[i + rim] < 0.8
+                        || alpha[i - rim * width] < 0.8 || alpha[i + rim * width] < 0.8
+                    let t = edge ? 0 : min(1, max(0, (shape[i] / top - 0.12) / 0.6))
+                    shape[i] = t * t * (3 - 2 * t)
+                }
+            }
+        } else {
+            for i in 0..<count { shape[i] = 0.2126 * red[i] + 0.7152 * green[i] + 0.0722 * blue[i] }
+        }
+        let color = tint.usingColorSpace(.sRGB) ?? .gray
+        let tr = Float(color.redComponent), tg = Float(color.greenComponent), tb = Float(color.blueComponent)
+        let ink: Float = dark ? 1 : 0
+        for y in 0..<height {
+            for x in 0..<width {
+                let i = y * width + x
+                let p = data + y * row + x * 4
+                let s = shape[i]
+                var out = (s, s, s)
+                var a = alpha[i]
+                switch style {
+                case "mono":
+                    let v = 0.07 + 0.93 * s
+                    out = (v, v, v)
+                case "clear":
+                    out = (ink, ink, ink)
+                    a *= 0.16 + 0.8 * s
+                case "tint":
+                    func mix(_ c: Float) -> Float { c * 0.22 * (1 - s) + (c * 0.75 + 0.25) * s }
+                    out = (mix(tr), mix(tg), mix(tb))
+                default:
+                    break
+                }
+                p[0] = UInt8(min(1, out.0) * a * 255)
+                p[1] = UInt8(min(1, out.1) * a * 255)
+                p[2] = UInt8(min(1, out.2) * a * 255)
+                p[3] = UInt8(a * 255)
+            }
+        }
+    }
+
+    // L'icone du fichier Calendrier est fixe : le jour est dessine ici, comme le fait le Dock d'Apple
+    static func calendar(_ date: Date) -> NSImage {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: appLanguage == "en" ? "en_GB" : "fr_FR")
+        formatter.dateFormat = "EEE"
+        let name = formatter.string(from: date)
+        let week = name.prefix(1).uppercased() + name.dropFirst()
+        let day = String(Calendar.current.component(.day, from: date))
+        return NSImage(size: NSSize(width: 256, height: 256), flipped: false) { _ in
+            let plate = NSRect(x: 25, y: 25, width: 206, height: 206)
+            NSColor.white.setFill()
+            NSBezierPath(roundedRect: plate, xRadius: 47, yRadius: 47).fill()
+            func write(_ text: String, _ font: NSFont, _ color: NSColor, middle: CGFloat) {
+                let line = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: color])
+                let size = line.size()
+                // Centre sur la hauteur des majuscules
+                let base = middle - font.capHeight / 2 + font.descender
+                line.draw(at: NSPoint(x: 128 - size.width / 2, y: base))
+            }
+            write(week, NSFont.systemFont(ofSize: 47, weight: .medium), NSColor(srgbRed: 1, green: 0.231, blue: 0.188, alpha: 1), middle: 183)
+            write(day, NSFont.systemFont(ofSize: 122, weight: .regular), NSColor(white: 0.12, alpha: 1), middle: 98)
+            return true
+        }
+    }
+}
+
+// Le bas du fond d'ecran, flou : sert de fond quand le dock est transparent devant celui d'Apple
+struct Wallpaper {
+    var image: NSImage
+    var luminance: Double
+}
+
+extension DockModel {
+    static func systemIsDark() -> Bool { UserDefaults.standard.string(forKey: "AppleInterfaceStyle") == "Dark" }
+
+    var baseColor: NSColor {
+        NSColor(hex: dockColor) ?? (systemDark ? NSColor(srgbRed: 0.15, green: 0.15, blue: 0.155, alpha: 1)
+                                               : NSColor(srgbRed: 0.93, green: 0.93, blue: 0.94, alpha: 1))
+    }
+
+    // Texte clair ou fonce selon ce qu'il y a vraiment derriere
+    var darkContent: Bool {
+        let behind = wallpaper?.luminance ?? (systemDark ? 0.2 : 0.75)
+        return baseColor.luminance * (1 - transparency) + behind * transparency < 0.55
+    }
+
+    func refreshIcons() {
+        iconTicket += 1
+        let current = iconTicket
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+            guard let self = self, self.iconTicket == current else { return }
+            self.dropIcons()
+        }
+    }
+
+    func updateWallpaper() {
+        guard transparency > 0, let screen = NSScreen.screens.first,
+              let url = NSWorkspace.shared.desktopImageURL(for: screen) else {
+            wallpaperKey = ""
+            if wallpaper != nil { wallpaper = nil }
+            return
+        }
+        let size = screen.frame.size
+        let key = "\(url.path)|\(size)"
+        guard key != wallpaperKey else { return }
+        wallpaperKey = key
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = DockModel.strip(of: url, screen: size)
+            DispatchQueue.main.async {
+                guard let self = self, self.wallpaperKey == key else { return }
+                self.wallpaper = result
+                self.refreshIcons()
+            }
+        }
+    }
+
+    static let stripHeight: CGFloat = 120
+
+    private static func strip(of url: URL, screen: CGSize) -> Wallpaper? {
+        let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                                        kCGImageSourceCreateThumbnailWithTransform: true,
+                                        kCGImageSourceThumbnailMaxPixelSize: 2000]
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let picture = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        // Remplit l'ecran sans deformer, comme le reglage par defaut de macOS
+        let scale = max(screen.width / CGFloat(picture.width), screen.height / CGFloat(picture.height))
+        let extra = CGSize(width: CGFloat(picture.width) * scale - screen.width, height: CGFloat(picture.height) * scale - screen.height)
+        let placed = CIImage(cgImage: picture)
+            .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            .transformed(by: CGAffineTransform(translationX: -extra.width / 2, y: -extra.height / 2))
+        let area = CGRect(x: 0, y: 0, width: screen.width, height: stripHeight)
+        let blurred = placed.clampedToExtent().applyingGaussianBlur(sigma: 12).cropped(to: area)
+        let context = CIContext()
+        guard let result = context.createCGImage(blurred, from: area),
+              let average = context.createCGImage(placed.cropped(to: area)
+                .transformed(by: CGAffineTransform(scaleX: 8 / area.width, y: 8 / area.height)),
+                                                  from: CGRect(x: 0, y: 0, width: 8, height: 8)) else { return nil }
+        let rep = NSBitmapImageRep(cgImage: average)
+        var sum = 0.0
+        for x in 0..<8 { for y in 0..<8 { sum += rep.colorAt(x: x, y: y)?.luminance ?? 0.5 } }
+        return Wallpaper(image: NSImage(cgImage: result, size: area.size), luminance: sum / 64)
+    }
+}
+
 // MARK: - Dossiers d'apps
 struct AppFolder: Codable, Equatable {
     var name: String
@@ -481,6 +722,23 @@ final class DockModel: ObservableObject {
     var onSettings: () -> Void = {}
     var onFolder: (String?) -> Void = { _ in }
     @Published var trusted = false
+    // Apparence. Couleur vide : suit le mode clair ou sombre du Mac
+    @Published var dockColor = "" { didSet { UserDefaults.standard.set(dockColor, forKey: "dockColor"); refreshIcons() } }
+    @Published var transparency = 0.0 {
+        didSet {
+            UserDefaults.standard.set(transparency, forKey: "transparency")
+            updateWallpaper()
+            if iconStyle == "clear" { refreshIcons() }
+        }
+    }
+    @Published var iconStyle = "color" { didSet { UserDefaults.standard.set(iconStyle, forKey: "iconStyle"); refreshIcons() } }
+    @Published var iconTint = "#4C9BFF" { didSet { UserDefaults.standard.set(iconTint, forKey: "iconTint"); refreshIcons() } }
+    @Published var systemDark = DockModel.systemIsDark()
+    @Published var wallpaper: Wallpaper? = nil
+    @Published var panelX: CGFloat = 0
+    var wallpaperKey = ""
+    var iconTicket = 0
+    private var iconDay = 0
     // Le Dock d'Apple est affiche derriere MyDock, qui le recouvre
     @Published var covered = false
     @Published var coverExtra: CGFloat = 0
@@ -519,6 +777,10 @@ final class DockModel: ObservableObject {
         autoHide = store.bool(forKey: "autoHide")
         if let value = store.object(forKey: "alignDock") as? Bool { alignDock = value }
         settings = WidgetSettings.load()
+        dockColor = store.string(forKey: "dockColor") ?? ""
+        iconStyle = store.string(forKey: "iconStyle") ?? "color"
+        iconTint = store.string(forKey: "iconTint") ?? "#4C9BFF"
+        transparency = store.double(forKey: "transparency")
         language = store.string(forKey: "language") ?? "auto"
         if let data = store.data(forKey: "folders"),
            let value = try? JSONDecoder().decode([String: AppFolder].self, from: data) { folders = value }
@@ -546,6 +808,7 @@ final class DockModel: ObservableObject {
         let system = Locale.preferredLanguages.first ?? "fr"
         appLanguage = language == "auto" ? (system.hasPrefix("fr") ? "fr" : "en") : language
         names = [:]
+        refreshIcons()
         onLanguage()
     }
 
@@ -597,8 +860,8 @@ final class DockModel: ObservableObject {
     // D'abord des espaces reduits ; le titre de la musique ne disparait que s'il n'y a vraiment plus de place.
     private var fitting: (gap: CGFloat, compact: Bool) {
         let ids = display
-        if fittedSize(ids, gap: 10, compact: false) >= min(CGFloat(size), 36) { return (gap: 10, compact: false) }
-        if fittedSize(ids, gap: 6, compact: false) >= min(CGFloat(size), 26) { return (gap: 6, compact: false) }
+        if fittedSize(ids, gap: 10, compact: false) >= min(CGFloat(size), 36) - 1 { return (gap: 10, compact: false) }
+        if fittedSize(ids, gap: 6, compact: false) >= min(CGFloat(size), 26) - 1 { return (gap: 6, compact: false) }
         return (gap: 6, compact: true)
     }
 
@@ -615,7 +878,9 @@ final class DockModel: ObservableObject {
         for id in ids {
             if isIcon(id) { count += 1 } else { used += fixedWidth(id, compact: compact) + gap }
         }
-        return min(CGFloat(size), max(20, (screenWidth - used) / max(1, count) - gap))
+        // Pas entier, comme les cases du Dock d'Apple
+        let step = (min(CGFloat(size), max(20, (screenWidth - used) / max(1, count) - gap)) + gap).rounded(.down)
+        return step - gap
     }
 
     var layout: DockLayout {
@@ -652,12 +917,32 @@ final class DockModel: ObservableObject {
         if let folder = folders[path] {
             image = DockModel.bitmap(folderIcon(folder))
         } else if let widget = widgetKind(path) {
-            image = DockModel.bitmap(widgetIcon(widget))
+            image = widget == .trash ? DockModel.bitmap(widgetIcon(widget)) : styled(widgetIcon(widget))
+        } else if bundleID(path) == "com.apple.iCal" {
+            image = styled(IconStyler.calendar(Date()))
         } else {
-            image = DockModel.bitmap(NSWorkspace.shared.icon(forFile: path))
+            image = styled(NSWorkspace.shared.icon(forFile: path))
         }
         icons[path] = image
         return image
+    }
+
+    private func styled(_ image: NSImage) -> NSImage {
+        let style = iconStyle, dark = darkContent
+        let tint = NSColor(hex: iconTint) ?? .systemBlue
+        return DockModel.bitmap(image) { IconStyler.apply(style, to: $0, dark: dark, tint: tint) }
+    }
+
+    func dropIcons() {
+        objectWillChange.send()
+        icons = [:]
+    }
+
+    // Le jour affiche sur Calendrier change a minuit
+    private func checkDay() {
+        let day = Calendar.current.component(.day, from: Date())
+        if iconDay != 0 && day != iconDay { dropIcons() }
+        iconDay = day
     }
 
     private func widgetIcon(_ widget: DockWidget) -> NSImage {
@@ -673,7 +958,7 @@ final class DockModel: ObservableObject {
     }
 
     // Image deja calculee une fois pour toutes : les deplacements restent fluides
-    private static func bitmap(_ image: NSImage) -> NSImage {
+    private static func bitmap(_ image: NSImage, change: (NSBitmapImageRep) -> Void = { _ in }) -> NSImage {
         let side = 256
         guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: side, pixelsHigh: side,
                                          bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
@@ -684,16 +969,18 @@ final class DockModel: ObservableObject {
         context.imageInterpolation = .high
         image.draw(in: NSRect(x: 0, y: 0, width: side, height: side))
         NSGraphicsContext.restoreGraphicsState()
+        change(rep)
         let result = NSImage(size: NSSize(width: side, height: side))
         result.addRepresentation(rep)
         return result
     }
 
     private func folderIcon(_ folder: AppFolder) -> NSImage {
-        let images = folder.apps.prefix(4).map { NSWorkspace.shared.icon(forFile: $0) }
+        let images = folder.apps.prefix(4).map { icon($0) }
+        let strength: CGFloat = iconStyle == "clear" ? 0.25 : 0.55
         return NSImage(size: NSSize(width: 256, height: 256), flipped: false) { _ in
             let plate = NSRect(x: 24, y: 24, width: 208, height: 208)
-            NSColor(white: 0.55, alpha: 0.55).setFill()
+            NSColor(white: 0.55, alpha: strength).setFill()
             NSBezierPath(roundedRect: plate, xRadius: 48, yRadius: 48).fill()
             for (index, image) in images.enumerated() {
                 let x: CGFloat = index % 2 == 0 ? 38 : 130
@@ -1164,6 +1451,8 @@ final class DockModel: ObservableObject {
         every(60) { [weak self] in self?.updateBattery() }
         every(4) { [weak self] in self?.updateMusic() }
         every(1) { [weak self] in self?.checkPomodoro() }
+        every(5) { [weak self] in self?.checkDay() }
+        every(30) { [weak self] in self?.updateWallpaper() }
     }
 
     private func every(_ seconds: TimeInterval, _ action: @escaping () -> Void) {
@@ -1562,6 +1851,7 @@ struct FolderView: View {
         .shadow(color: Color.black.opacity(0.25), radius: 12, y: 5)
         .padding(FolderView.margin)
         .fixedSize()
+        .environment(\.colorScheme, model.darkContent ? .dark : .light)
         .scaleEffect(motion.opened ? 1 : 0.5, anchor: .bottom)
         .opacity(motion.opened ? 1 : 0)
         .onAppear {
@@ -1644,10 +1934,20 @@ struct DockView: View {
 
     var body: some View {
         DockRow(model: model, motion: model.motion, layout: model.layout, zoom: CGFloat(model.zoom),
-                covered: model.covered, extraHeight: model.coverExtra)
+                covered: model.covered, extraHeight: model.coverExtra,
+                look: DockLook(base: model.baseColor, transparency: model.transparency,
+                               picture: model.wallpaper?.image, panelX: model.panelX))
             .fixedSize()
+            .environment(\.colorScheme, model.darkContent ? .dark : .light)
             .onChange(of: model.layoutKey) { model.onResize() }
     }
+}
+
+struct DockLook {
+    var base: NSColor
+    var transparency: Double
+    var picture: NSImage?
+    var panelX: CGFloat
 }
 
 struct DockRow: View {
@@ -1658,6 +1958,7 @@ struct DockRow: View {
 
     let covered: Bool
     let extraHeight: CGFloat
+    let look: DockLook
 
     private var headroom: CGFloat { layout.headroom(zoom) }
     private var sideMargin: CGFloat { layout.sideMargin(zoom) }
@@ -1688,9 +1989,30 @@ struct DockRow: View {
         .padding(.bottom, 4)
     }
 
+    // Du fond vers l'avant : verre (ou fond d'ecran devant le Dock d'Apple), puis couleur choisie
+    private func backdrop(_ wave: Wave) -> some View {
+        ZStack(alignment: .bottomLeading) {
+            if covered {
+                Rectangle().fill(Color(nsColor: look.base))
+                if look.transparency > 0, let picture = look.picture {
+                    Color.clear.overlay(alignment: .bottomLeading) {
+                        Image(nsImage: picture)
+                            .resizable()
+                            .frame(width: picture.size.width, height: picture.size.height)
+                            .offset(x: wave.left - look.panelX - sideMargin, y: 4)
+                    }
+                }
+            } else if look.transparency > 0 {
+                Rectangle().fill(.ultraThinMaterial)
+            }
+            Rectangle().fill(Color(nsColor: look.base).opacity(1 - look.transparency))
+        }
+    }
+
     private func plate(_ wave: Wave) -> some View {
         RoundedRectangle(cornerRadius: 22, style: .continuous)
-            .fill(covered ? AnyShapeStyle(Color(nsColor: .windowBackgroundColor)) : AnyShapeStyle(.ultraThinMaterial))
+            .fill(.clear)
+            .background { backdrop(wave).clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous)) }
             .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Color.white.opacity(0.2)))
             .contentShape(Rectangle())
             .contextMenu {
@@ -2270,6 +2592,25 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            Section(tr("Couleurs")) {
+                HStack(spacing: 8) {
+                    Text(tr("Dock"))
+                    Spacer()
+                    ForEach(["", "#1C1C1E", "#F2F2F4", "#6E6E73", "#1F3A5F", "#274638", "#5E2B2B"], id: \.self) { hex in
+                        swatch(hex)
+                    }
+                    ColorPicker("", selection: colorBinding(\.dockColor, model.baseColor), supportsOpacity: false)
+                        .labelsHidden()
+                        .help(tr("Choisir une couleur"))
+                }
+                Slider(value: $model.transparency, in: 0...1, label: { Text(tr("Transparence")) })
+                Picker(tr("Style des apps"), selection: $model.iconStyle) {
+                    ForEach(IconStyler.styles, id: \.self) { style in Text(IconStyler.title(style)).tag(style) }
+                }
+                if model.iconStyle == "tint" {
+                    ColorPicker(tr("Couleur des apps"), selection: colorBinding(\.iconTint, .systemBlue), supportsOpacity: false)
+                }
+            }
             Section {
                 DisclosureGroup("Widgets") {
                     ForEach(DockWidget.allCases.filter { $0 != .badges }) { widget in
@@ -2288,7 +2629,33 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 420, height: 460)
+        .frame(width: 420, height: 600)
+    }
+
+    private func colorBinding(_ key: ReferenceWritableKeyPath<DockModel, String>, _ fallback: NSColor) -> Binding<Color> {
+        Binding(get: { Color(nsColor: NSColor(hex: model[keyPath: key]) ?? fallback) },
+                set: { model[keyPath: key] = NSColor($0).hex })
+    }
+
+    // Premier rond, moitie claire moitie foncee : suit le mode du Mac
+    private func swatch(_ hex: String) -> some View {
+        let chosen = model.dockColor == hex
+        return Button { model.dockColor = hex } label: {
+            ZStack {
+                if let color = NSColor(hex: hex) {
+                    Circle().fill(Color(nsColor: color))
+                } else {
+                    Circle().fill(LinearGradient(stops: [.init(color: .white, location: 0.5), .init(color: .black, location: 0.5)],
+                                                 startPoint: .topLeading, endPoint: .bottomTrailing))
+                }
+                Circle().strokeBorder(Color.primary.opacity(0.25), lineWidth: 1)
+            }
+            .frame(width: 20, height: 20)
+            .padding(3)
+            .overlay(Circle().strokeBorder(Color.accentColor, lineWidth: chosen ? 2 : 0))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(hex.isEmpty ? tr("Automatique") : hex)
     }
 }
 
@@ -2492,7 +2859,7 @@ extension DockModel {
                             + ", bords \(edges), brut \(raw), milieu \(Int(screenMiddle)), cases \(frames.count), plaque \(plate)", round)
                 guard width > 5 else { done(false, 0, .zero); return }
                 var changed = false
-                if abs(width / plan.pitch - 1) > 0.008, round < 3 {
+                if abs(width - plan.pitch) > 0.6, round < 3 {
                     DockAligner.tileRatio *= Double(plan.pitch / width)
                     changed = true
                 }
@@ -2782,6 +3149,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hosting = ClickThroughHostingView(rootView: DockView(model: model))
         hosting.sizingOptions = [.intrinsicContentSize]
         panel.contentView = hosting
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(spaceChanged),
+                                                          name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
+        DistributedNotificationCenter.default().addObserver(self, selector: #selector(themeChanged),
+                                                            name: Notification.Name("AppleInterfaceThemeChangedNotification"), object: nil)
         tracker.onMove = { [weak self] point in self?.mouseMoved(to: point) }
         hosting.addTrackingArea(NSTrackingArea(rect: .zero,
                                                options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
@@ -2909,7 +3280,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func openSettings() {
         if settingsWindow == nil {
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 460),
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 600),
                                   styleMask: [.titled, .closable], backing: .buffered, defer: false)
             window.title = tr("Réglages de MyDock")
             window.isReleasedWhenClosed = false
@@ -2919,6 +3290,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         NSApp.activate(ignoringOtherApps: true)
         settingsWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    // Chaque bureau peut avoir son fond d'ecran
+    @objc private func spaceChanged() { model.updateWallpaper() }
+
+    @objc private func themeChanged() {
+        model.systemDark = DockModel.systemIsDark()
+        model.refreshIcons()
     }
 
     private func mouseMoved(to point: NSPoint?) {
@@ -3021,6 +3400,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let shift = AppleDock.wanted && model.alignDock ? alignShift : 0
         panel.setFrame(NSRect(x: area.midX - size.width / 2 + shift, y: (AppleDock.covered ? screen.frame.minY : area.minY) + 4,
                               width: size.width, height: size.height), display: true)
+        if model.panelX != panel.frame.minX - screen.frame.minX { model.panelX = panel.frame.minX - screen.frame.minX }
     }
 
     private func buildMenu() {
