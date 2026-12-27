@@ -3,8 +3,8 @@
 # Installe uniquement dans ~/Applications/MyDock.app
 # Desinstaller : quitter MyDock (le Dock d'Apple revient) puis mettre ce fichier .app a la corbeille.
 set -euo pipefail
-BUILD=18
-VERSION=1.4
+BUILD=19
+VERSION=1.5
 
 if [ "$(uname)" != "Darwin" ]; then
   echo "Ce script fonctionne uniquement sur un Mac."; exit 1
@@ -141,10 +141,7 @@ private let english: [String: String] = [
     "Gauche": "Left",
     "Bas": "Bottom",
     "Droite": "Right",
-    "Taille des apps": "App size",
     "Agrandissement au survol": "Magnification on hover",
-    "Largeur du dock": "Dock width",
-    "Hauteur du dock": "Dock height",
     "Comportement": "Behavior",
     "Effet de réduction": "Minimize effect",
     "Génie": "Genie",
@@ -155,6 +152,7 @@ private let english: [String: String] = [
     "Afficher les apps récentes": "Show recent apps",
     "Autres réglages de macOS…": "Other macOS settings…",
     "Revenir aux couleurs d'origine": "Back to original colors",
+    "Taille du dock": "Dock size",
     "Langue": "Language",
     "Automatique": "Automatic",
     "Modifier le widget…": "Edit widget…"
@@ -409,25 +407,26 @@ extension DockModel {
     }
 
     // Element a cette place de la rangee, pour le clic droit
-    func item(at position: CGFloat) -> String? {
+    func item(at position: CGFloat) -> (id: String, center: CGFloat)? {
         let current = layout
         for index in current.ids.indices where abs(position - current.centers[index]) <= current.widths[index] / 2 + 1 {
-            return current.ids[index]
+            return (id: current.ids[index], center: current.centers[index])
         }
         return nil
     }
 
     // Vrai menu du Dock d'Apple, avec toutes les fenetres de l'app
-    func showNativeMenu(_ path: String, missing: @escaping () -> Void) {
+    func showNativeMenu(_ path: String, center: CGFloat, missing: @escaping () -> Void) {
         guard let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first else {
             missing()
             return
         }
         let pid = dock.processIdentifier
         let id = bundleID(path)
-        // Le dock revient au repos et n'en bouge plus : la fleche du menu tombe ainsi sur l'icone
+        // Le dock se fige avec la vague en place, centree sur l'icone cliquee :
+        // a cet endroit precis, l'icone est juste devant sa case, sous la fleche du menu
         motion.locked = true
-        motion.mouseX = nil
+        motion.mouseX = center
         menuTicket += 1
         let ticket = menuTicket
         let before = DockModel.dockWindows(pid)
@@ -460,10 +459,10 @@ extension DockModel {
 
     // Libere le dock quand le menu d'Apple se ferme
     private func waitForMenu(_ pid: pid_t, before: Set<Int>, ticket: Int, seen: Bool, tries: Int) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
             guard let self = self, self.menuTicket == ticket else { return }
             let open = !DockModel.dockWindows(pid).subtracting(before).isEmpty
-            if open || (!seen && tries < 16) {
+            if open || (!seen && tries < 40) {
                 self.waitForMenu(pid, before: before, ticket: ticket, seen: seen || open, tries: tries + 1)
             } else {
                 self.motion.locked = false
@@ -823,8 +822,6 @@ final class DockModel: ObservableObject {
     var onFolder: (String?) -> Void = { _ in }
     @Published var trusted = false
     @Published var side = DockSide.bottom { didSet { UserDefaults.standard.set(side.rawValue, forKey: "side"); wallpaperKey = ""; updateWallpaper(); onSide() } }
-    // Marge au-dessus et au-dessous des icones
-    @Published var thickness = 10.0 { didSet { UserDefaults.standard.set(thickness, forKey: "thickness") } }
     @Published var minimizeEffect = "genie" { didSet { UserDefaults.standard.set(minimizeEffect, forKey: "minimizeEffect") } }
     @Published var bounces = true { didSet { UserDefaults.standard.set(bounces, forKey: "bounces") } }
     @Published var dots = true { didSet { UserDefaults.standard.set(dots, forKey: "dots") } }
@@ -898,7 +895,6 @@ final class DockModel: ObservableObject {
             store.set(true, forKey: "reset13")
         }
         side = DockSide(rawValue: store.string(forKey: "side") ?? "") ?? .bottom
-        thickness = store.object(forKey: "thickness") as? Double ?? 10
         minimizeEffect = store.string(forKey: "minimizeEffect") ?? "genie"
         bounces = store.object(forKey: "bounces") as? Bool ?? true
         dots = store.object(forKey: "dots") as? Bool ?? true
@@ -986,50 +982,62 @@ final class DockModel: ObservableObject {
         return ids
     }
 
-    // Les icones retrecissent s'il y en a trop pour l'ecran.
-    // D'abord des espaces reduits ; le titre de la musique ne disparait que s'il n'y a vraiment plus de place.
-    private var fitting: (gap: CGFloat, compact: Bool) {
-        let ids = display
-        if fittedSize(ids, gap: 10, compact: false) >= min(CGFloat(size), 36) - 1 { return (gap: 10, compact: false) }
-        if fittedSize(ids, gap: 6, compact: false) >= min(CGFloat(size), 26) - 1 { return (gap: 6, compact: false) }
-        return (gap: 6, compact: true)
+    // Tout le dock est dessine a l'echelle 1 (icones de 44 points, espaces de 10) puis agrandi d'un bloc.
+    static let baseIcon: CGFloat = 44
+    static let baseGap: CGFloat = 10
+
+    // Longueur a l'echelle 1, avec une place gardee pour les autres apps ouvertes
+    private func baseLength(compact: Bool) -> CGFloat {
+        let reserved = max(0, extraSlots - (showsOpenApps ? extraApps.count : 0))
+        var total: CGFloat = 24 + CGFloat(reserved) * (DockModel.baseIcon + DockModel.baseGap)
+        for id in display { total += (isIcon(id) ? DockModel.baseIcon : baseWidth(id, compact: compact)) + DockModel.baseGap }
+        return total
     }
 
-    var compact: Bool { fitting.compact }
-
-    private func fixedWidth(_ id: String, compact: Bool) -> CGFloat {
+    private func baseWidth(_ id: String, compact: Bool) -> CGFloat {
         guard let widget = widgetKind(id) else { return 9 }
         return side.vertical ? tileLength(widget) : tileWidth(widget, compact: compact)
     }
 
-    private func fittedSize(_ ids: [String], gap: CGFloat, compact: Bool) -> CGFloat {
-        var used: CGFloat = 90
-        var count: CGFloat = 0
-        for id in ids {
-            if isIcon(id) { count += 1 } else { used += fixedWidth(id, compact: compact) + gap }
+    // Echelle choisie, limitee par la place a l'ecran. Le titre de la musique ne disparait qu'en dernier recours.
+    private var fitting: (unit: CGFloat, compact: Bool) {
+        let wanted = CGFloat(size) / DockModel.baseIcon
+        var room = (screenWidth - 70) / baseLength(compact: false)
+        var compact = false
+        if settings.musicTitle && musicVisible && !side.vertical && room < min(wanted, 0.55) {
+            compact = true
+            room = (screenWidth - 70) / baseLength(compact: true)
         }
-        count += CGFloat(max(0, extraSlots - (showsOpenApps ? extraApps.count : 0)))
         // Pas entier, comme les cases du Dock d'Apple
-        let step = (min(CGFloat(size), max(20, (screenWidth - used) / max(1, count) - gap)) + gap).rounded(.down)
-        return step - gap
+        let step = DockModel.baseIcon + DockModel.baseGap
+        return (unit: max(24, (step * min(wanted, room)).rounded(.down)) / step, compact: compact)
+    }
+
+    var compact: Bool { fitting.compact }
+
+    // Au-dela, le dock ne tiendrait plus sur l'ecran
+    var maxSize: Double {
+        Double((screenWidth - 70) / baseLength(compact: false) * DockModel.baseIcon).rounded(.up)
     }
 
     var layout: DockLayout {
         let ids = display
         let choice = fitting
         let tight = choice.compact
+        let unit = choice.unit
         var result = DockLayout()
-        result.gap = choice.gap
-        result.size = fittedSize(ids, gap: result.gap, compact: tight)
+        result.unit = unit
+        result.gap = DockModel.baseGap * unit
+        result.size = DockModel.baseIcon * unit
         result.ids = ids
         result.side = side
         let tiles = ids.contains { !isIcon($0) && !isSeparator($0) }
-        // Epaisseur : une colonne de 64 points quand il y a des widgets sur le cote
-        result.cross = tiles ? max(result.size, side.vertical ? 64 : min(56, max(36, result.size))) : result.size
+        // Epaisseur : une colonne plus large quand il y a des widgets sur le cote
+        result.cross = tiles && side.vertical ? 64 * unit : result.size
         var x: CGFloat = 0
         for id in ids {
             let icon = isIcon(id)
-            let width = icon ? result.size : fixedWidth(id, compact: tight)
+            let width = icon ? result.size : baseWidth(id, compact: tight) * unit
             result.widths.append(width)
             result.magnifies.append(icon)
             result.zones.append(isFolder(id) ? result.size * 0.32 : (isApp(id) ? result.size * 0.25 : 0))
@@ -1040,13 +1048,16 @@ final class DockModel: ObservableObject {
     }
 
     // Change des que la largeur ou la hauteur du dock doit changer
-    // Marge choisie, ou davantage s'il le faut pour recouvrir le Dock d'Apple
-    var crossPad: CGFloat { max(CGFloat(thickness), (coverMin - layout.cross) / 2) }
+    // Marge a l'echelle, ou davantage s'il le faut pour recouvrir le Dock d'Apple
+    var crossPad: CGFloat {
+        let current = layout
+        return max(14.5 * current.unit, (coverMin - current.cross) / 2)
+    }
 
     var layoutKey: String {
         let current = layout
         let end = (current.centers.last ?? 0) + (current.widths.last ?? 0) / 2
-        return "\(end)|\(current.size)|\(zoom)|\(coverMin)|\(thickness)|\(side)"
+        return "\(end)|\(current.size)|\(zoom)|\(coverMin)|\(side)"
     }
 
     func icon(_ path: String) -> NSImage {
@@ -1821,6 +1832,7 @@ enum DockSide: String, CaseIterable {
 struct DockLayout {
     var side = DockSide.bottom
     var cross: CGFloat = 46     // epaisseur du contenu
+    var unit: CGFloat = 1       // echelle de tout le dock
     var ids: [String] = []
     var widths: [CGFloat] = []
     var magnifies: [Bool] = []
@@ -1884,7 +1896,7 @@ struct Wave {
 // Souris et glisser, a part du reste : seule la rangee se redessine pendant un mouvement
 final class DockMotion: ObservableObject {
     @Published var mouseX: CGFloat? = nil
-    var locked = false
+    @Published var locked = false
 
     @Published var dragged: String? = nil
     @Published var dragX: CGFloat = 0
@@ -1984,7 +1996,7 @@ struct Tile<Content: View>: View {
         content()
             .padding(.horizontal, padding)
             .frame(width: width, height: height)
-            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.primary.opacity(0.08)))
+            .background(RoundedRectangle(cornerRadius: min(width, height) * 0.27, style: .continuous).fill(Color.primary.opacity(0.08)))
     }
 }
 
@@ -2195,7 +2207,7 @@ struct DockRow: View {
         .contentShape(Rectangle())
         .coordinateSpace(name: "row")
         .padding(side.inner, -headroom)
-        .padding(side.along, 12)
+        .padding(side.along, 12 * current.unit)
         .padding(side.across, pad)
         .background { plate(wave) }
         .animation(.interactiveSpring(response: 0.12, dampingFraction: 0.9), value: motion.mouseX)
@@ -2234,10 +2246,11 @@ struct DockRow: View {
     }
 
     private func plate(_ wave: Wave) -> some View {
-        RoundedRectangle(cornerRadius: 22, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 26 * layout.unit, style: .continuous)
+        return shape
             .fill(.clear)
-            .background { backdrop(wave).clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous)) }
-            .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Color.white.opacity(0.2)))
+            .background { backdrop(wave).clipShape(shape) }
+            .overlay(shape.strokeBorder(Color.white.opacity(0.2)))
             .contentShape(Rectangle())
             .contextMenu {
                 Button(tr("Ajouter un séparateur")) { model.addSeparator() }
@@ -2248,7 +2261,7 @@ struct DockRow: View {
     }
 
     private func isUnderMouse(_ index: Int, _ layout: DockLayout) -> Bool {
-        guard motion.dragged == nil, let mouse = motion.mouseX else { return false }
+        guard motion.dragged == nil, !motion.locked, let mouse = motion.mouseX else { return false }
         return abs(mouse - layout.centers[index]) <= (layout.widths[index] + layout.gap) / 2
     }
 
@@ -2257,7 +2270,7 @@ struct DockRow: View {
         let hovered = isUnderMouse(index, layout)
         let shift: CGFloat = motion.dragged == nil ? wave.offsets[index] : motion.offset(index)
         let slide: Animation? = moving ? nil : Animation.easeOut(duration: 0.15)
-        return CellView(model: model, id: id, side: layout.side, size: layout.size, width: layout.widths[index], cross: layout.cross,
+        return CellView(model: model, id: id, side: layout.side, size: layout.size, unit: layout.unit, width: layout.widths[index], cross: layout.cross,
                         scale: wave.scales[index], hovered: hovered, highlighted: motion.over == id)
             .opacity(moving && motion.outside ? 0.35 : 1)
             .offset(layout.side.shift(along: shift))
@@ -2294,6 +2307,7 @@ struct CellView: View {
     let id: String
     let side: DockSide
     let size: CGFloat
+    let unit: CGFloat
     let width: CGFloat
     let cross: CGFloat
     let scale: CGFloat
@@ -2307,7 +2321,7 @@ struct CellView: View {
             icon
         } else if let widget = model.widgetKind(id) {
             WidgetView(model: model, widget: widget, width: side.vertical ? cross : width,
-                       height: side.vertical ? width : min(56, max(36, size)), vertical: side.vertical)
+                       height: side.vertical ? width : size, vertical: side.vertical, unit: unit)
                 .contextMenu {
                     Button(tr("Modifier le widget…")) { model.onEditWidget(widget) }
                     Button(tr("Masquer")) { model.setWidget(widget, visible: false) }
@@ -2471,6 +2485,7 @@ struct WidgetView: View {
     let width: CGFloat
     let height: CGFloat
     let vertical: Bool
+    let unit: CGFloat     // echelle du dock : tout le widget suit
 
     var body: some View {
         switch widget {
@@ -2495,18 +2510,18 @@ struct WidgetView: View {
     private func clockTile(_ date: Date) -> some View {
         let detail = model.dateText(date)
         let analog = model.settings.clockStyle == "analog"
-        let stack = analog && !vertical ? AnyLayout(HStackLayout(spacing: 6)) : AnyLayout(VStackLayout(spacing: 0))
-        return Tile(width: width, height: height, padding: vertical ? 3 : 10) {
+        let stack = analog && !vertical ? AnyLayout(HStackLayout(spacing: 6 * unit)) : AnyLayout(VStackLayout(spacing: 0))
+        return Tile(width: width, height: height, padding: (vertical ? 3 : 10) * unit) {
             stack {
                 if analog {
                     AnalogClock(date: date, zone: model.zone, seconds: model.settings.clockSeconds,
-                                side: vertical ? 42 : min(38, height - 6))
+                                side: vertical ? 42 * unit : min(38 * unit, height - 6 * unit))
                 } else {
                     Text(model.timeText(date))
-                        .font(.system(size: 17, weight: .semibold, design: .rounded))
+                        .font(.system(size: 17 * unit, weight: .semibold, design: .rounded))
                         .monospacedDigit()
                 }
-                if !detail.isEmpty { Text(detail).font(.system(size: 10)).foregroundStyle(.secondary) }
+                if !detail.isEmpty { Text(detail).font(.system(size: 10 * unit)).foregroundStyle(.secondary) }
             }
             .lineLimit(1)
             .minimumScaleFactor(vertical ? 0.5 : 0.9)
@@ -2515,13 +2530,13 @@ struct WidgetView: View {
 
     private var weather: some View {
         let detail = model.weatherDetail
-        return Tile(width: width, height: height, padding: vertical ? 3 : 10) {
+        return Tile(width: width, height: height, padding: (vertical ? 3 : 10) * unit) {
             VStack(spacing: 0) {
-                HStack(spacing: 5) {
-                    Image(systemName: model.weatherSymbol).symbolRenderingMode(.multicolor)
-                    Text(model.temperature).font(.system(size: 15, weight: .medium, design: .rounded))
+                HStack(spacing: 5 * unit) {
+                    Image(systemName: model.weatherSymbol).font(.system(size: 14 * unit)).symbolRenderingMode(.multicolor)
+                    Text(model.temperature).font(.system(size: 15 * unit, weight: .medium, design: .rounded))
                 }
-                if !detail.isEmpty { Text(detail).font(.system(size: 10)).foregroundStyle(.secondary) }
+                if !detail.isEmpty { Text(detail).font(.system(size: 10 * unit)).foregroundStyle(.secondary) }
             }
             .lineLimit(1)
             .minimumScaleFactor(vertical ? 0.5 : 0.9)
@@ -2530,12 +2545,12 @@ struct WidgetView: View {
     }
 
     private var music: some View {
-        Tile(width: width, height: height, padding: vertical ? 2 : 10) {
-            HStack(spacing: vertical ? 2 : 10) {
+        Tile(width: width, height: height, padding: (vertical ? 2 : 10) * unit) {
+            HStack(spacing: (vertical ? 2 : 10) * unit) {
                 if model.settings.musicTitle && !model.compact && !vertical {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(model.track.isEmpty ? tr("Musique") : model.track).font(.system(size: 12, weight: .semibold))
-                        Text(model.track.isEmpty ? tr("Rien en lecture") : model.artist).font(.system(size: 10)).foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 1 * unit) {
+                        Text(model.track.isEmpty ? tr("Musique") : model.track).font(.system(size: 12 * unit, weight: .semibold))
+                        Text(model.track.isEmpty ? tr("Rien en lecture") : model.artist).font(.system(size: 10 * unit)).foregroundStyle(.secondary)
                     }
                     .lineLimit(1)
                     Spacer(minLength: 0)
@@ -2554,8 +2569,8 @@ struct WidgetView: View {
     private func control(_ symbol: String, _ label: String, _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: 13))
-                .frame(width: 18, height: 28)
+                .font(.system(size: 13 * unit))
+                .frame(width: 18 * unit, height: 28 * unit)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -2564,13 +2579,13 @@ struct WidgetView: View {
     }
 
     private var chrono: some View {
-        let stack = vertical ? AnyLayout(VStackLayout(spacing: 2)) : AnyLayout(HStackLayout(spacing: 6))
-        return Tile(width: width, height: height, padding: vertical ? 3 : 10) {
+        let stack = vertical ? AnyLayout(VStackLayout(spacing: 2 * unit)) : AnyLayout(HStackLayout(spacing: 6 * unit))
+        return Tile(width: width, height: height, padding: (vertical ? 3 : 10) * unit) {
             stack {
                 Button { model.toggleChrono() } label: {
-                    HStack(spacing: vertical ? 2 : 5) {
+                    HStack(spacing: (vertical ? 2 : 5) * unit) {
                         Image(systemName: model.chronoStart == nil ? "stopwatch" : "pause.fill")
-                            .font(.system(size: vertical ? 10 : 13))
+                            .font(.system(size: (vertical ? 10 : 13) * unit))
                             .foregroundStyle(Color.orange)
                         if model.chronoStart != nil {
                             TimelineView(.periodic(from: Date(timeIntervalSince1970: 0), by: 1)) { context in
@@ -2587,7 +2602,7 @@ struct WidgetView: View {
                 // Toujours la, pour que le widget garde sa largeur
                 Group {
                     Button { model.resetChrono() } label: {
-                        Image(systemName: "arrow.counterclockwise").font(.system(size: 11)).contentShape(Rectangle())
+                        Image(systemName: "arrow.counterclockwise").font(.system(size: 11 * unit)).contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .help(tr("Remettre à zéro"))
@@ -2605,7 +2620,7 @@ struct WidgetView: View {
             ? String(format: "%d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60)
             : String(format: "%02d:%02d", seconds / 60, seconds % 60)
         return Text(text)
-            .font(.system(size: 14, weight: .medium, design: .rounded))
+            .font(.system(size: 14 * unit, weight: .medium, design: .rounded))
             .monospacedDigit()
             .lineLimit(1)
             .minimumScaleFactor(0.6)
@@ -2615,21 +2630,21 @@ struct WidgetView: View {
         let level = model.battery ?? 0
         let color: Color = level <= 20 && !model.charging ? .red : .green
         let time = model.batteryTimeText
-        let stack = vertical ? AnyLayout(VStackLayout(spacing: 1)) : AnyLayout(HStackLayout(spacing: 5))
-        return Tile(width: width, height: height, padding: vertical ? 3 : 10) {
+        let stack = vertical ? AnyLayout(VStackLayout(spacing: 1 * unit)) : AnyLayout(HStackLayout(spacing: 5 * unit))
+        return Tile(width: width, height: height, padding: (vertical ? 3 : 10) * unit) {
             stack {
                 if model.settings.batteryStyle == "ring" {
                     ring(level, color)
                 } else {
-                    HStack(spacing: vertical ? 2 : 5) {
+                    HStack(spacing: (vertical ? 2 : 5) * unit) {
                         Image(systemName: model.charging ? "bolt.fill" : "battery.75percent").foregroundStyle(color)
-                            .font(.system(size: vertical ? 10 : 13))
+                            .font(.system(size: (vertical ? 10 : 13) * unit))
                         if model.settings.batteryPercent {
-                            Text("\(level)%").font(.system(size: vertical ? 11 : 13, weight: .medium, design: .rounded))
+                            Text("\(level)%").font(.system(size: (vertical ? 11 : 13) * unit, weight: .medium, design: .rounded))
                         }
                     }
                 }
-                if !time.isEmpty { Text(time).font(.system(size: 11)).foregroundStyle(.secondary) }
+                if !time.isEmpty { Text(time).font(.system(size: 11 * unit)).foregroundStyle(.secondary) }
             }
             .lineLimit(1)
             .fixedSize()
@@ -2637,16 +2652,16 @@ struct WidgetView: View {
     }
 
     private func ring(_ level: Int, _ color: Color) -> some View {
-        let side = vertical ? 34 : min(34, height - 6)
+        let side = vertical ? 34 * unit : min(34 * unit, height - 6 * unit)
         return ZStack {
-            Circle().stroke(Color.primary.opacity(0.15), lineWidth: 3.5)
+            Circle().stroke(Color.primary.opacity(0.15), lineWidth: 3.5 * unit)
             Circle().trim(from: 0, to: CGFloat(level) / 100)
-                .stroke(color, style: StrokeStyle(lineWidth: 3.5, lineCap: .round))
+                .stroke(color, style: StrokeStyle(lineWidth: 3.5 * unit, lineCap: .round))
                 .rotationEffect(.degrees(-90))
             if model.settings.batteryPercent {
-                Text("\(level)").font(.system(size: 11, weight: .semibold, design: .rounded))
+                Text("\(level)").font(.system(size: 11 * unit, weight: .semibold, design: .rounded))
             } else {
-                Image(systemName: model.charging ? "bolt.fill" : "laptopcomputer").font(.system(size: 10))
+                Image(systemName: model.charging ? "bolt.fill" : "laptopcomputer").font(.system(size: 10 * unit))
             }
         }
         .frame(width: side, height: side)
@@ -2831,9 +2846,10 @@ struct SettingsView: View {
                     Text(tr("Droite")).tag(DockSide.right)
                 }
                 .pickerStyle(.segmented)
-                Slider(value: $model.size, in: 28...80, label: { Text(tr("Taille des apps")) })
+                // Le curseur s'arrete a la plus grande taille qui tient sur l'ecran
+                Slider(value: Binding(get: { min(model.size, model.maxSize) }, set: { model.size = $0 }),
+                       in: 20...max(21, model.maxSize), label: { Text(tr("Taille du dock")) })
                 Slider(value: $model.zoom, in: 1...2.2, label: { Text(tr("Agrandissement au survol")) })
-                Slider(value: $model.thickness, in: 4...36, label: { Text(tr(model.side.vertical ? "Largeur du dock" : "Hauteur du dock")) })
                 Picker(tr("Langue"), selection: $model.language) {
                     Text(tr("Automatique")).tag("auto")
                     Text("Français").tag("fr")
@@ -3066,7 +3082,7 @@ extension DockModel {
         for index in current.ids.indices where !current.magnifies[index] && current.ids[index] != DockModel.extrasSeparator {
             fixed += current.widths[index]
         }
-        return "\(shown)|\(inside)|\(Int(size))|\(Int(fixed / 12))|\(Int(screenWidth))|\(alignDock)|\(autoHide)|\(side)|\(minimizeEffect)|\(showsOpenApps)"
+        return "\(shown)|\(inside)|\(Int(current.size + current.gap))|\(Int(fixed / 12))|\(Int(screenWidth))|\(alignDock)|\(autoHide)|\(side)|\(minimizeEffect)|\(showsOpenApps)"
     }
 
     func dockPlan() -> DockPlan? {
@@ -3512,7 +3528,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.onRightClick = { [weak self] event in
             // La place vient du clic lui-meme : juste, meme si la souris n'a pas bouge depuis le dernier menu
             guard let self = self, let position = self.rowPosition(event.locationInWindow),
-                  let id = self.model.item(at: position) else { return false }
+                  let target = self.model.item(at: position) else { return false }
+            let id = target.id
             if let widget = self.model.widgetKind(id), !self.model.isIcon(id) {
                 self.showEditor(widget)
                 return true
@@ -3520,7 +3537,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // Une app : le menu du Dock d'Apple. Avec Option, celui de MyDock.
             if !event.modifierFlags.contains(.option), self.model.trusted, self.model.isApp(id) {
                 self.closeFolder()
-                self.model.showNativeMenu(id) { [weak self] in self?.showSimpleMenu(id) }
+                self.model.showNativeMenu(id, center: target.center) { [weak self] in self?.showSimpleMenu(id) }
                 return true
             }
             return false
@@ -3548,7 +3565,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if AppleDock.wanted { perform(#selector(startReplacing), with: nil, afterDelay: 2.5) }
         let watcher = Timer(timeInterval: 0.12, target: self, selector: #selector(checkAutoHide), userInfo: nil, repeats: true)
         RunLoop.main.add(watcher, forMode: .common)
-        let follower = Timer(timeInterval: 5, target: self, selector: #selector(followChanges), userInfo: nil, repeats: true)
+        let follower = Timer(timeInterval: 1.5, target: self, selector: #selector(followChanges), userInfo: nil, repeats: true)
         RunLoop.main.add(follower, forMode: .common)
 
         NotificationCenter.default.addObserver(self, selector: #selector(layoutPanel),
@@ -3737,7 +3754,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .left: depth = point.x
         case .right: depth = panel.frame.width - point.x
         }
-        let x = (layout.side.vertical ? panel.frame.height - point.y : point.x) - layout.sideMargin(zoom) - 12
+        let x = (layout.side.vertical ? panel.frame.height - point.y : point.x) - layout.sideMargin(zoom) - 12 * layout.unit
         let end = (layout.centers.last ?? 0) + (layout.widths.last ?? 0) / 2
         return depth <= limit && x > -14 && x < end + 14 ? x : nil
     }
