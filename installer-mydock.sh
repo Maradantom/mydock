@@ -3,8 +3,8 @@
 # Installe uniquement dans ~/Applications/MyDock.app
 # Desinstaller : quitter MyDock (le Dock d'Apple revient) puis mettre ce fichier .app a la corbeille.
 set -euo pipefail
-BUILD=22
-VERSION=1.8
+BUILD=23
+VERSION=1.9
 
 if [ "$(uname)" != "Darwin" ]; then
   echo "Ce script fonctionne uniquement sur un Mac."; exit 1
@@ -117,14 +117,16 @@ private let english: [String: String] = [
     "Lieu": "Location",
     "Chercher une ville": "Search for a city",
     "Replier les fenêtres vers leur icône": "Minimize windows to their icon",
-    "Nuances de gris": "Grayscale",
-    "Noir et blanc": "Black and white",
+    "Doux": "Soft",
+    "Sombre": "Dark",
+    "Gris": "Gray",
+    "Intensité": "Strength",
     "Transparent": "Clear",
     "Teinté": "Tinted",
     "Couleur": "Color",
     "Choisir une couleur": "Pick a color",
     "Transparence": "Transparency",
-    "Style des apps": "App style",
+    "Filtre sur les apps": "App filter",
     "Couleur des apps": "App color",
     "Chrono": "Stopwatch",
     "Chrono : cliquer pour lancer ou mettre en pause": "Stopwatch: click to start or pause",
@@ -164,11 +166,10 @@ private let english: [String: String] = [
     "MyDock cherche à l'ouverture puis chaque nuit à minuit, installe la nouvelle version et te prévient.": "MyDock checks when it opens and every night at midnight, installs the new version and lets you know.",
     "MyDock cherche à l'ouverture puis chaque nuit à minuit, et te prévient sans rien installer.": "MyDock checks when it opens and every night at midnight, and lets you know without installing anything.",
     "Plus tard": "Later",
-    "Recherche impossible": "Can't check",
-    "MyDock est à jour": "MyDock is up to date",
+    "MyDock est à jour (version %@).": "MyDock is up to date (version %@).",
     "MyDock %@ est disponible": "MyDock %@ is available",
     "MyDock redémarre tout seul après l'installation.": "MyDock restarts by itself after installing.",
-    "Installation de MyDock %@": "Installing MyDock %@",
+    "La version %@ s'installe. MyDock va redémarrer tout seul.": "Installing version %@. MyDock will restart by itself.",
     "Installation impossible": "Can't install",
     "La mise à jour n'a pas pu s'installer": "The update couldn't be installed",
     "Ta version actuelle continue de marcher.": "Your current version keeps working.",
@@ -617,105 +618,72 @@ extension NSColor {
 }
 
 enum IconStyler {
-    static let styles = ["color", "gray", "mono", "clear", "tint"]
+    static let styles = ["color", "soft", "dark", "gray", "tint", "clear"]
 
     static func title(_ style: String) -> String {
         switch style {
-        case "gray": return tr("Nuances de gris")
-        case "mono": return tr("Noir et blanc")
-        case "clear": return tr("Transparent")
+        case "soft": return tr("Doux")
+        case "dark": return tr("Sombre")
+        case "gray": return tr("Gris")
         case "tint": return tr("Teinté")
+        case "clear": return tr("Transparent")
         default: return tr("Couleur")
         }
     }
 
-    // Separe le motif de l'icone de son fond, puis recolore les deux
-    static func apply(_ style: String, to rep: NSBitmapImageRep, dark: Bool, tint: NSColor) {
+    // Un filtre pose par-dessus l'icone : le meme calcul pour chaque point, sans jamais chercher
+    // le motif ni le fond. Les ecarts de luminosite restent, donc rien ne se deforme ni ne disparait.
+    static func apply(_ style: String, to rep: NSBitmapImageRep, strength: Double, tint: NSColor) {
         guard style != "color", let data = rep.bitmapData, rep.samplesPerPixel == 4 else { return }
         let width = rep.pixelsWide, height = rep.pixelsHigh, row = rep.bytesPerRow
-        let count = width * height
-        var red = [Float](repeating: 0, count: count)
-        var green = red, blue = red, alpha = red
-        for y in 0..<height {
-            for x in 0..<width {
-                let p = data + y * row + x * 4
-                let a = Float(p[3]) / 255
-                let i = y * width + x
-                alpha[i] = a
-                if a > 0 {
-                    red[i] = min(1, Float(p[0]) / 255 / a)
-                    green[i] = min(1, Float(p[1]) / 255 / a)
-                    blue[i] = min(1, Float(p[2]) / 255 / a)
-                }
-            }
-        }
-        // Couleur du fond : mediane de quelques points du bord
-        let spots: [(Float, Float)] = [(0.5, 0.06), (0.06, 0.5), (0.94, 0.5), (0.5, 0.94), (0.14, 0.14), (0.14, 0.86),
-                                       (0.86, 0.86), (0.86, 0.14), (0.25, 0.06), (0.06, 0.3), (0.06, 0.7), (0.94, 0.7)]
-        var samples: [Int] = []
-        for (fx, fy) in spots {
-            let x = Int((0.098 + fx * 0.804) * Float(width)), y = Int((0.098 + fy * 0.804) * Float(height))
-            let i = min(height - 1, y) * width + min(width - 1, x)
-            if alpha[i] > 0.8 { samples.append(i) }
-        }
-        let plain = samples.count >= 6
-        func median(_ values: [Float]) -> Float { values.sorted()[values.count / 2] }
-        var shape = [Float](repeating: 0, count: count)
-        if plain && style != "gray" {
-            let r = median(samples.map { red[$0] }), g = median(samples.map { green[$0] }), b = median(samples.map { blue[$0] })
-            var histogram = [Int](repeating: 0, count: 256)
-            var opaque = 0
-            for i in 0..<count {
-                let d = max(abs(red[i] - r), max(abs(green[i] - g), abs(blue[i] - b)))
-                shape[i] = d
-                if alpha[i] > 0.9 { histogram[Int(d * 255)] += 1; opaque += 1 }
-            }
-            var seen = 0, bin = 255
-            while bin > 0 && seen < opaque * 3 / 100 { seen += histogram[bin]; bin -= 1 }
-            let top = max(0.25, Float(bin) / 255)
-            let rim = width / 36
-            for y in 0..<height {
-                for x in 0..<width {
-                    let i = y * width + x
-                    guard alpha[i] > 0 else { continue }
-                    // Le liseret clair du bord n'appartient pas au motif
-                    let edge = x < rim || y < rim || x >= width - rim || y >= height - rim
-                        || alpha[i - rim] < 0.8 || alpha[i + rim] < 0.8
-                        || alpha[i - rim * width] < 0.8 || alpha[i + rim * width] < 0.8
-                    let t = edge ? 0 : min(1, max(0, (shape[i] / top - 0.12) / 0.6))
-                    shape[i] = t * t * (3 - 2 * t)
-                }
-            }
-        } else {
-            for i in 0..<count { shape[i] = 0.2126 * red[i] + 0.7152 * green[i] + 0.0722 * blue[i] }
-        }
+        let k = Float(min(1, max(0, strength)))
         let color = tint.usingColorSpace(.sRGB) ?? .gray
-        let tr = Float(color.redComponent), tg = Float(color.greenComponent), tb = Float(color.blueComponent)
-        let ink: Float = dark ? 1 : 0
+        let tintRed = Float(color.redComponent), tintGreen = Float(color.greenComponent), tintBlue = Float(color.blueComponent)
+
+        func mix(_ from: Float, _ to: Float, _ amount: Float) -> Float { from + (to - from) * amount }
+        // Du noir a la teinte, puis de la teinte au blanc
+        func ramp(_ channel: Float, _ light: Float) -> Float {
+            light < 0.5 ? channel * light * 2 : channel + (1 - channel) * (light * 2 - 1)
+        }
+
         for y in 0..<height {
             for x in 0..<width {
-                let i = y * width + x
                 let p = data + y * row + x * 4
-                let s = shape[i]
-                var out = (s, s, s)
-                var a = alpha[i]
+                let alpha = Float(p[3]) / 255
+                guard alpha > 0 else { continue }
+                var red = min(1, Float(p[0]) / 255 / alpha)
+                var green = min(1, Float(p[1]) / 255 / alpha)
+                var blue = min(1, Float(p[2]) / 255 / alpha)
+                var out = alpha
+                let light = 0.2126 * red + 0.7152 * green + 0.0722 * blue
                 switch style {
-                case "mono":
-                    let v = 0.07 + 0.93 * s
-                    out = (v, v, v)
-                case "clear":
-                    out = (ink, ink, ink)
-                    a *= 0.16 + 0.8 * s
+                case "soft":
+                    // Couleurs un peu moins vives, sous un voile clair
+                    red = mix(mix(red, light, 0.45 * k), 1, 0.2 * k)
+                    green = mix(mix(green, light, 0.45 * k), 1, 0.2 * k)
+                    blue = mix(mix(blue, light, 0.45 * k), 1, 0.2 * k)
+                case "dark":
+                    let shade = 1 - 0.5 * k
+                    red = mix(red, light, 0.25 * k) * shade
+                    green = mix(green, light, 0.25 * k) * shade
+                    blue = mix(blue, light, 0.25 * k) * shade
+                case "gray":
+                    red = mix(red, light, k)
+                    green = mix(green, light, k)
+                    blue = mix(blue, light, k)
                 case "tint":
-                    func mix(_ c: Float) -> Float { c * 0.22 * (1 - s) + (c * 0.75 + 0.25) * s }
-                    out = (mix(tr), mix(tg), mix(tb))
+                    red = mix(red, ramp(tintRed, light), 0.9 * k)
+                    green = mix(green, ramp(tintGreen, light), 0.9 * k)
+                    blue = mix(blue, ramp(tintBlue, light), 0.9 * k)
+                case "clear":
+                    out = alpha * (1 - 0.6 * k)
                 default:
                     break
                 }
-                p[0] = UInt8(min(1, out.0) * a * 255)
-                p[1] = UInt8(min(1, out.1) * a * 255)
-                p[2] = UInt8(min(1, out.2) * a * 255)
-                p[3] = UInt8(a * 255)
+                p[0] = UInt8(min(1, max(0, red)) * out * 255)
+                p[1] = UInt8(min(1, max(0, green)) * out * 255)
+                p[2] = UInt8(min(1, max(0, blue)) * out * 255)
+                p[3] = UInt8(out * 255)
             }
         }
     }
@@ -907,10 +875,15 @@ final class DockModel: ObservableObject {
         didSet {
             UserDefaults.standard.set(transparency, forKey: "transparency")
             updateWallpaper()
-            if iconStyle == "clear" { refreshIcons() }
         }
     }
     @Published var iconStyle = "color" { didSet { UserDefaults.standard.set(iconStyle, forKey: "iconStyle"); refreshIcons() } }
+    @Published var iconStrength = 0.7 {
+        didSet {
+            UserDefaults.standard.set(iconStrength, forKey: "iconStrength")
+            if iconStyle != "color" { refreshIcons() }
+        }
+    }
     @Published var iconTint = "#4C9BFF" { didSet { UserDefaults.standard.set(iconTint, forKey: "iconTint"); refreshIcons() } }
     @Published var systemDark = DockModel.systemIsDark()
     @Published var wallpaper: Wallpaper? = nil
@@ -923,7 +896,7 @@ final class DockModel: ObservableObject {
     private var iconDay = 0
     // Le Dock d'Apple est affiche derriere MyDock, qui le recouvre
     @Published var covered = false
-    // Un instant, pendant une reduction ou un menu : le Dock d'Apple est derriere, MyDock le cache
+    // Un instant, pendant une reduction ou un menu : le Dock d'Apple est derriere, le verre devient plus flou
     @Published var masking = false
     var onReveal: (Bool) -> Void = { _ in }
     var onLogin: () -> Void = {}
@@ -991,7 +964,10 @@ final class DockModel: ObservableObject {
         chronoTotal = store.double(forKey: "chronoTotal")
         chronoStart = store.object(forKey: "chronoStart") as? Date
         dockColor = store.string(forKey: "dockColor") ?? ""
-        iconStyle = store.string(forKey: "iconStyle") ?? "color"
+        let savedStyle = store.string(forKey: "iconStyle") ?? "color"
+        // L'ancien « Noir et blanc » devient le filtre gris
+        iconStyle = savedStyle == "mono" ? "gray" : savedStyle
+        iconStrength = store.object(forKey: "iconStrength") as? Double ?? 0.7
         iconTint = store.string(forKey: "iconTint") ?? "#4C9BFF"
         transparency = store.double(forKey: "transparency")
         language = store.string(forKey: "language") ?? "auto"
@@ -1172,6 +1148,12 @@ final class DockModel: ObservableObject {
         return "\(end)|\(current.size)|\(zoom)|\(coverMargin ?? 0)|\(side)"
     }
 
+    // Change des que la place des apps peut bouger, ici ou dans le Dock d'Apple.
+    // Une app rangee dans un dossier compte aussi : le Dock d'Apple lui ajoute une case quand elle s'ouvre.
+    var placeKey: String {
+        layoutKey + "|" + runningPinned.sorted().joined(separator: ",") + "|" + extraApps.joined(separator: ",")
+    }
+
     func icon(_ path: String) -> NSImage {
         if let image = icons[path] { return image }
         let image: NSImage
@@ -1189,18 +1171,18 @@ final class DockModel: ObservableObject {
     }
 
     private func styled(_ image: NSImage) -> NSImage {
-        let style = iconStyle, dark = darkContent
+        let style = iconStyle, strength = iconStrength
         let tint = NSColor(hex: iconTint) ?? .systemBlue
-        return DockModel.bitmap(image) { IconStyler.apply(style, to: $0, dark: dark, tint: tint) }
+        return DockModel.bitmap(image) { IconStyler.apply(style, to: $0, strength: strength, tint: tint) }
     }
 
     // Une app dans chaque style, pour choisir a l'oeil dans les reglages
     func preview(_ style: String) -> NSImage {
         if let image = previews[style] { return image }
         let path = apps.first { isApp($0) && bundleID($0) != "com.apple.finder" } ?? "/System/Applications/Notes.app"
-        let dark = baseColor.luminance < 0.55
+        let strength = iconStrength
         let tint = NSColor(hex: iconTint) ?? .systemBlue
-        let image = DockModel.bitmap(NSWorkspace.shared.icon(forFile: path)) { IconStyler.apply(style, to: $0, dark: dark, tint: tint) }
+        let image = DockModel.bitmap(NSWorkspace.shared.icon(forFile: path)) { IconStyler.apply(style, to: $0, strength: strength, tint: tint) }
         previews[style] = image
         return image
     }
@@ -2348,7 +2330,7 @@ struct DockView: View {
 
     var body: some View {
         DockRow(model: model, motion: model.motion, layout: model.layout, zoom: CGFloat(model.zoom),
-                covered: model.covered || model.masking, pad: model.crossPad,
+                covered: model.covered, masking: model.masking, pad: model.crossPad,
                 look: DockLook(base: model.baseColor, transparency: model.transparency,
                                picture: model.wallpaper?.image, panelX: model.panelX))
             .fixedSize()
@@ -2371,6 +2353,7 @@ struct DockRow: View {
     let zoom: CGFloat
 
     let covered: Bool
+    let masking: Bool
     let pad: CGFloat
     let look: DockLook
 
@@ -2426,7 +2409,9 @@ struct DockRow: View {
                 }
             } else if look.transparency > 0 {
                 // Vrai verre : on voit ce qu'il y a derriere, de moins en moins flou jusqu'a 100 %
-                Rectangle().fill(.ultraThinMaterial).opacity(min(1, 2 * (1 - look.transparency)))
+                // Pendant que le Dock d'Apple passe derriere, le meme verre reste, juste assez flou pour le cacher
+                Rectangle().fill(.ultraThinMaterial).opacity(masking ? 1 : min(1, 2 * (1 - look.transparency)))
+                    .animation(.easeOut(duration: 0.15), value: masking)
                 // Presque invisible, mais garde les clics entre deux icones
                 Rectangle().fill(Color.black.opacity(0.02))
             }
@@ -3285,11 +3270,20 @@ struct SettingsView: View {
                     .frame(width: 46, alignment: .trailing)
             }
         }
-        Section(tr("Style des apps")) {
-            HStack(spacing: 8) {
+        Section(tr("Filtre sur les apps")) {
+            HStack(spacing: 6) {
                 ForEach(IconStyler.styles, id: \.self) { style in styleCard(style) }
             }
             .frame(maxWidth: .infinity)
+            if model.iconStyle != "color" {
+                HStack {
+                    Slider(value: $model.iconStrength, in: 0.1...1, label: { Text(tr("Intensité")) })
+                    Text("\(Int((model.iconStrength * 100).rounded())) %")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .frame(width: 46, alignment: .trailing)
+                }
+            }
             if model.iconStyle == "tint" {
                 ColorPicker(tr("Couleur des apps"), selection: colorBinding(\.iconTint, .systemBlue), supportsOpacity: false)
             }
@@ -3313,7 +3307,7 @@ struct SettingsView: View {
                     .resizable()
                     .interpolation(.high)
                     .frame(width: 50, height: 50)
-                    .padding(7)
+                    .padding(5)
                     .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color(nsColor: model.baseColor)))
                     .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .strokeBorder(chosen ? Color.accentColor : Color.primary.opacity(0.15), lineWidth: chosen ? 2.5 : 1))
@@ -3394,7 +3388,7 @@ struct SettingsView: View {
                 }
                 Spacer()
                 if let update = model.update {
-                    Button(tr("Installer")) { Updater.install(update) }.buttonStyle(.borderedProminent)
+                    Button(tr("Installer")) { Updater.install(update, asked: true) }.buttonStyle(.borderedProminent)
                 } else {
                     Button(tr("Rechercher")) { Updater.check(manual: true) }
                 }
@@ -3439,44 +3433,14 @@ struct SettingsView: View {
     }
 }
 
-// MARK: - Avis de MyDock, en haut a droite comme une notification
+// MARK: - Avis de MyDock, dans une fenetre d'alerte de macOS
 struct Notice {
     var title: String
-    var text: String
+    var text = ""
     var button: String? = nil
     var action: () -> Void = {}
-    var stays = false
-}
-
-struct NoticeView: View {
-    let notice: Notice
-    let onClose: () -> Void
-
-    var body: some View {
-        HStack(spacing: 12) {
-            Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 38, height: 38)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(notice.title).font(.system(size: 13, weight: .semibold))
-                Text(notice.text).font(.system(size: 12)).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 0)
-            VStack(spacing: 5) {
-                if let button = notice.button {
-                    Button(button) { onClose(); notice.action() }.buttonStyle(.borderedProminent)
-                }
-                Button(notice.button == nil ? "OK" : tr("Plus tard"), action: onClose)
-            }
-            .controlSize(.small)
-        }
-        .padding(14)
-        .frame(width: 350)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Color.primary.opacity(0.12)))
-        .shadow(color: Color.black.opacity(0.22), radius: 10, y: 4)
-        .padding(18)
-        .fixedSize()
-    }
+    // Demande par un clic : la fenetre prend le clavier
+    var asked = false
 }
 
 // MARK: - Mises a jour depuis le GitHub de Tom
@@ -3514,33 +3478,34 @@ enum Updater {
               script.contains("\n# FIN-MYDOCK\n"),
               let latest = Int(number) else {
             if manual {
-                show(Notice(title: tr("Recherche impossible"), text: tr("Impossible de vérifier les mises à jour pour le moment.")))
+                show(Notice(title: tr("Impossible de vérifier les mises à jour pour le moment."), asked: true))
             }
             return
         }
         let title = lines.first { $0.hasPrefix("VERSION=") }.map { String($0.dropFirst(8)) } ?? "\(latest)"
         guard latest > build else {
             found(nil)
-            if manual { show(Notice(title: tr("MyDock est à jour"), text: "Version " + version)) }
+            if manual { show(Notice(title: String(format: tr("MyDock est à jour (version %@)."), version), asked: true)) }
             return
         }
         let update = PendingUpdate(build: latest, version: title, script: script)
         found(update)
         // Une version qui n'a pas pu s'installer n'est pas retentee toute seule
         let failed = UserDefaults.standard.integer(forKey: "triedBuild") == latest
-        if automatic() && !failed && !manual {
-            install(update)
+        if automatic() && (manual || !failed) {
+            install(update, asked: manual)
             return
         }
         show(Notice(title: String(format: tr("MyDock %@ est disponible"), title),
                     text: tr("MyDock redémarre tout seul après l'installation."),
-                    button: tr("Installer"), action: { install(update) }, stays: true))
+                    button: tr("Installer"), action: { install(update, asked: true) }, asked: manual))
     }
 
-    static func install(_ update: PendingUpdate) {
+    static func install(_ update: PendingUpdate, asked: Bool) {
         UserDefaults.standard.set(update.build, forKey: "triedBuild")
-        show(Notice(title: String(format: tr("Installation de MyDock %@"), update.version),
-                    text: tr("MyDock redémarre tout seul après l'installation."), stays: true))
+        if asked {
+            show(Notice(title: String(format: tr("La version %@ s'installe. MyDock va redémarrer tout seul."), update.version), asked: true))
+        }
         let file = NSTemporaryDirectory() + "mydock-\(update.build).sh"
         let log = NSHomeDirectory() + "/Library/Logs/MyDock.log"
         do {
@@ -3557,7 +3522,7 @@ enum Updater {
         // Toujours la au bout de trois minutes : la compilation a echoue
         DispatchQueue.main.asyncAfter(deadline: .now() + 180) {
             show(Notice(title: tr("La mise à jour n'a pas pu s'installer"),
-                        text: tr("Ta version actuelle continue de marcher."), stays: true))
+                        text: tr("Ta version actuelle continue de marcher.")))
         }
     }
 
@@ -3720,7 +3685,7 @@ extension DockModel {
                 // Un decalage de plus d'une demi-case demande de deplacer les espaces, donc un redemarrage
                 let move = !resize && mayAdjust && abs(offset) > plan.pitch * 0.5
                 if move { DockAligner.rightUnits -= Double(2 * offset / plan.pitch) }
-                done(resize, move, abs(offset) <= plan.pitch * 0.5 ? offset : 0, plate)
+                done(resize, move, abs(offset) <= plan.pitch * 1.1 ? offset : 0, plate)
             }
         }
     }
@@ -4078,7 +4043,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var alignRounds = 0
     private var currentPlan: DockPlan?
     private var planLayout = ""
-    private var planExtras: [String] = []
+    private var measuredPlace = ""
+    private var mayMove = false
     private var applyTicket = 0
     private var hasMoved = false
     private var lastPitch: CGFloat = 0
@@ -4091,7 +4057,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var openMenu: NSMenu?
     private var revealTicket = 0
     private var minimizeMonitor: Any?
-    private var noticePanel: NSPanel?
+    private var noticeAlert: NSAlert?
+    private var noticeAction: () -> Void = {}
     private let settingsState = SettingsState()
     private var alignedMusic = true
     private var waitTicks = 0
@@ -4442,10 +4409,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    // Clic sur le bouton jaune d'une fenetre : on prepare le Dock avant que la fenetre ne se replie
+    // Clic sur le bouton jaune d'une fenetre, ou ⌘M : on prepare le Dock avant que la fenetre ne se replie
     private func watchMinimize() {
-        minimizeMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] _ in
-            DispatchQueue.main.async { self?.prepareMinimize() }
+        minimizeMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .keyDown]) { [weak self] event in
+            if event.type == .leftMouseDown {
+                DispatchQueue.main.async { self?.prepareMinimize() }
+                return
+            }
+            // ⌘M, ou ⌥⌘M qui reduit toutes les fenetres
+            let keys = event.modifierFlags.intersection([.command, .control, .shift])
+            guard keys == .command, event.charactersIgnoringModifiers?.lowercased() == "m" else { return }
+            self?.reveal()
+            self?.conceal(after: 0.9)
         }
     }
 
@@ -4463,39 +4438,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                   (role as? String) == "AXMinimizeButton" else { return }
             DispatchQueue.main.async {
                 self?.reveal()
-                self?.conceal(after: 1.3)
+                self?.concealAfterRelease()
             }
         }
     }
 
-    // Avis en haut a droite, sous la barre des menus
-    private func showNotice(_ notice: Notice) {
-        noticePanel?.orderOut(nil)
-        guard let screen = NSScreen.main ?? NSScreen.screens.first else { return }
-        let view = NSHostingView(rootView: NoticeView(notice: notice, onClose: { [weak self] in
-            self?.noticePanel?.orderOut(nil)
-            self?.noticePanel = nil
-        }))
-        let size = view.fittingSize
-        let area = screen.visibleFrame
-        let window = PopupPanel(contentRect: NSRect(x: area.maxX - size.width, y: area.maxY - size.height, width: size.width, height: size.height),
-                                styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        window.level = .statusBar
-        window.isOpaque = false
-        window.backgroundColor = .clear
-        window.hasShadow = false
-        window.hidesOnDeactivate = false
-        window.isReleasedWhenClosed = false
-        window.collectionBehavior = [.canJoinAllSpaces, .stationary]
-        window.contentView = view
-        window.orderFrontRegardless()
-        noticePanel = window
-        guard !notice.stays else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 7) { [weak self, weak window] in
-            guard let self = self, let window = window, self.noticePanel === window else { return }
-            window.orderOut(nil)
-            self.noticePanel = nil
+    // La fenetre se replie quand on relache le bouton : le Dock d'Apple repart juste apres
+    private func concealAfterRelease() {
+        guard NSEvent.pressedMouseButtons & 1 == 1 else {
+            conceal(after: 0.8)
+            return
         }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in self?.concealAfterRelease() }
+    }
+
+    // Alerte de macOS, au centre de l'ecran. Affichee sans bloquer l'app : le dock continue de marcher derriere.
+    private func showNotice(_ notice: Notice) {
+        closeNotice()
+        let alert = NSAlert()
+        alert.messageText = notice.title
+        alert.informativeText = notice.text
+        alert.addButton(withTitle: notice.button ?? "OK")
+        if notice.button != nil { alert.addButton(withTitle: tr("Plus tard")) }
+        for (index, button) in alert.buttons.enumerated() {
+            button.target = self
+            button.action = index == 0 ? #selector(acceptNotice) : #selector(closeNotice)
+        }
+        alert.layout()
+        let window = alert.window
+        window.isReleasedWhenClosed = false
+        window.hidesOnDeactivate = false
+        window.level = .floating
+        window.center()
+        noticeAlert = alert
+        noticeAction = notice.action
+        if notice.asked {
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+        } else {
+            window.orderFrontRegardless()
+        }
+    }
+
+    @objc private func acceptNotice() {
+        let action = noticeAction
+        closeNotice()
+        action()
+    }
+
+    @objc private func closeNotice() {
+        guard let alert = noticeAlert else { return }
+        alert.window.orderOut(nil)
+        noticeAlert = nil
+        noticeAction = {}
+        // Garde l'alerte en memoire jusqu'a la fin du clic en cours
+        DispatchQueue.main.async { _ = alert.buttons.count }
     }
 
     // Menu de l'app : c'est lui qui donne les raccourcis habituels (Cmd + virgule, Cmd + Q, Cmd + W, copier-coller)
@@ -4566,6 +4563,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alignedMusic = model.musicVisible
         alignRounds = 0
         hasMoved = false
+        mayMove = true
+        measuredPlace = model.placeKey
         applyPlan()
     }
 
@@ -4585,7 +4584,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if restarted && !windows.isEmpty { self.keepMinimized(windows) }
                 self.layoutPanel()
                 if restarted { self.layoutSoon() }
-                self.planExtras = self.model.extraApps
+                self.measuredPlace = self.model.placeKey
                 if self.currentPlan != nil { self.measureLater(restarted ? 4 : 1) }
             }
         }
@@ -4608,7 +4607,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Les mesures verticales se comptent depuis le haut de l'ecran
         let middle = vertical ? screen.frame.maxY - screen.visibleFrame.midY : screen.visibleFrame.midX
         model.measureDock(plan, screenMiddle: middle, vertical: vertical, round: round,
-                          mayAdjust: !moved && !hasMoved) { [weak self] resize, move, rest, plate in
+                          mayAdjust: mayMove && !moved && !hasMoved) { [weak self] resize, move, rest, plate in
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 if resize && AppleDock.canResizeLive {
@@ -4622,7 +4621,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     return
                 }
                 self.alignShift = rest
-                if self.model.covered || self.model.masking, plate.height > 0 {
+                if self.model.covered, plate.height > 0 {
                     // MyDock est au moins aussi epais que le Dock d'Apple
                     let reach: CGFloat
                     switch self.model.side {
@@ -4649,6 +4648,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard AppleDock.wanted, !alignedKey.isEmpty, panel.isVisible, model.motion.dragged == nil, !model.motion.locked,
               folderPanel == nil, NSEvent.pressedMouseButtons == 0 else { return }
         let key = model.alignKey
+        let steady = key == alignedKey
         if key != alignedKey && key == pendingKey {
             hideAppleDock()
         } else if model.musicVisible != alignedMusic {
@@ -4660,9 +4660,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     DispatchQueue.main.async { if free { self?.hideAppleDock() } }
                 }
             }
-        } else if model.extraApps != planExtras {
-            // Le Dock d'Apple suit tout seul les apps ouvertes : une mesure suffit, sans redemarrage
-            planExtras = model.extraApps
+        }
+        let place = model.placeKey
+        if steady, place != measuredPlace {
+            // Le Dock d'Apple suit tout seul les apps ouvertes : on mesure et on se recale, sans jamais le redemarrer
+            measuredPlace = place
+            mayMove = false
             alignRounds = 1
             measureLater(1)
         }
@@ -4773,7 +4776,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func checkUpdate() { Updater.check(manual: true) }
-    @objc private func installUpdate() { if let update = model.update { Updater.install(update) } }
+    @objc private func installUpdate() { if let update = model.update { Updater.install(update, asked: true) } }
 
     @objc private func quit() { NSApp.terminate(nil) }
 }

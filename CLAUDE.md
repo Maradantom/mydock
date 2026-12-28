@@ -43,13 +43,11 @@ Dock personnalisé pour Mac (Swift, AppKit + SwiftUI, macOS 14 minimum) qui remp
 - Dernière installation automatique : `~/Library/Logs/MyDock.log`
 - Secours si le Dock d'Apple ne revient pas après avoir quitté MyDock : `defaults delete com.apple.dock autohide-delay; defaults write com.apple.dock autohide -bool false; killall Dock`
 
-## À essayer en priorité (1.8, écrite sans avoir pu être testée)
+## À essayer en priorité (1.9, écrite sans avoir pu être compilée)
 
-- Transparence au-dessus de 0 : réduire une fenêtre avec le bouton jaune. Arrive-t-elle à hauteur de l'icône ? Le fond clignote-t-il ? Les fenêtres agrandies bougent-elles ?
-- Clic droit sur une app avec la transparence : flèche du menu bien placée.
-- Vague à l'agrandissement maximal, surtout aux deux bouts du dock.
-- Nouvelle fenêtre de réglages, ⌘, ⌘Q et ⌘W.
-- « Masquer sans musique » et retour du widget.
+- Transparence au-dessus de 0 : réduire une fenêtre au bouton jaune puis avec ⌘M. Hauteur juste ? Le fond reste-t-il le même verre ?
+- Ouvrir une app rangée dans un dossier, puis réduire une fenêtre : MyDock doit s'être recalé (`placeKey`).
+- Filtres sur les apps (`IconStyler.apply`) et leur intensité.
+- Avis de mise à jour : alerte de macOS non bloquante (`showNotice`), même style que MyNotch.
 - Dock à gauche et à droite, jamais vérifiés à l'écran.
-- Avis de mise à jour, et message en cas d'échec d'installation.
-- Connu : avec la transparence, ⌘M replie encore la fenêtre un peu trop bas.
+- Connu : si le widget musique apparaît ou disparaît pendant que des fenêtres sont réduites, l'alignement complet attend qu'elles soient rouvertes.
